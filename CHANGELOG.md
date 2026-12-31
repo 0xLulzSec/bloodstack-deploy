@@ -3,16 +3,55 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## Unreleased
-
-- Library shape for registry listing (bloodbank): removed `entry` from the
-  library manifest, declared `caps: []` (smallest true set; see manifest),
-  moved the example program to the `examples/` workspace member, and pinned
-  the toolchain in `workspace.blood`.
+## [Unreleased]
 
 ## [0.1.0] - 2026-12-31
 
+### Security
+
+- Differential-probe hardening, fail-closed (breaking for inputs
+  that previously slipped through): Dockerfile fields rendered
+  unquoted (`USER`, `WORKDIR`, `COPY` source/destination,
+  `binary_path`) refuse `$` variable expansion, spaces/flags,
+  traversal (`../../etc`, `/usr/../etc`), and system-directory
+  destinations (`/etc/passwd`, `/bin`, `/usr/lib`, ...); copy
+  sources refuse globs (`*`, `*.pem`), `.`/`./` whole-context
+  copies, and secret files in any case (`.ENV`, `id_rsa`,
+  `*.key`, `credentials`, ...); the generators validate workdir,
+  entrypoint/cmd arguments (empty/newline refused), and the user
+  spec including flag-like users and a root group (`10001:0`);
+  secret literals are refused by name (`SIGNING_KEY`,
+  `MY_PASSWD`, `REDIS_URL`, ...), by credential-shaped value
+  (AWS keys, token prefixes, URL userinfo) in env and labels,
+  and as literal `secret_refs` values; custom
+  `org.opencontainers.*` labels are refused and dropped by
+  `oci_labels` so they cannot spoof version/title; mutable tags
+  are refused in any case (`Latest`, `LATEST`); rollback
+  blue-green gates shell-quote the binary and health URL.
+
 ### Added
+
+- Library shape for registry listing (bloodbank): the root manifest has
+  no `entry`, declares `caps: []` (smallest true set), the example
+  program lives in the `examples/` workspace member, and the toolchain
+  is pinned in `workspace.blood`.
+- Local tag+checksum release gate (`scripts/release-gate.sh`,
+  `RELEASE-GATE.md`, `SHA256SUMS` with file-list completeness).
+- Hardening with named negative tests: preview names hash the original
+  branch identity (slug-colliding branches no longer share an
+  environment), overflow-safe preview expiry, Dockerfile/OCI
+  generators refuse root users, literal secrets, and unsafe copy
+  sources, rollback plans validate domain/port, gate green itself
+  before blue-green traffic moves, pause canary rollouts, truly
+  recreate, and can pin a namespace. Manifest JSON carries
+  `schema_version` (only 1), refuses leading-zero numbers, invalid
+  UTF-8, and an explicitly empty entrypoint; validation covers
+  copy sources, workdir, entrypoint/cmd arguments, user format,
+  and strict `version`/`revision`/`source`/`created` formats;
+  healthcheck renderers validate port/binary and YAML-quote the
+  k8s probe path. CI pins `actions/checkout` by full SHA, the
+  Blood installer by SHA-256, the runner image, and `clang-18`,
+  enforced by the release gate.
 
 - Preview environment naming: DNS-safe slugs, PR-aware environment
   and namespace names capped at 63 bytes with hash-suffix truncation,

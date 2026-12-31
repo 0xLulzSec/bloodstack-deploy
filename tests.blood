@@ -172,7 +172,7 @@ test "healthcheck renderings" {
     let probes = ok_text(k8s_probes(h, "/usr/local/bin/app", 8080))
     assert probes.contains("livenessProbe:")
     assert probes.contains("readinessProbe:")
-    assert probes.contains("path: /ready")
+    assert probes.contains("path: \"/ready\"")
     assert probes.contains("port: 8080")
     assert dockerfile_healthcheck(Healthcheck.http("nope", 0), "/app", 80) is .Err(_)
 }
@@ -463,7 +463,7 @@ test "negative: preview hostname over 253 and huge ttl" {
         label.push("a")
         i = i + 1
     }
-    let domain = "${label}.${label}.${label}.example.com"
+    let domain = "${label}.${label}.${label}.${label}.example.com"
     assert preview_env("api", "main", 0, domain) is .Err(_)
     assert !is_preview_expired(1000, 18446744073709551615, 2000)
     assert !is_preview_expired(2000, 1, 1000)
@@ -561,4 +561,308 @@ test "negative: k8s readiness threshold follows retries" {
     let text = ok_text(k8s_probes(h, "/usr/local/bin/app", 8080))
     assert !text.contains("failureThreshold: 2")
     assert text.contains("failureThreshold: 1")
+}
+
+test "negative: manifest json schema and explicit empties" {
+    // Unsupported schema version is refused, never guessed at.
+    assert parse_manifest_json("{\"schema_version\": 2, \"app\": \"api\", \"image\": \"api:v1\"}") is .Err(_)
+    assert parse_manifest_json("{\"schema_version\": \"1\", \"app\": \"api\", \"image\": \"api:v1\"}") is .Err(_)
+    let v1 = match parse_manifest_json("{\"schema_version\": 1, \"app\": \"api\", \"image\": \"api:v1\"}") {
+        .Ok(v) => v,
+        .Err(msg) => { assert false; Manifest.new(msg, "app:v1") },
+    }
+    assert v1.schema_version == 1
+    assert manifest_to_json(v1).contains("\"schema_version\": 1")
+    // Explicitly empty entrypoint is an error, not a silent default.
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"entrypoint\": []}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"health\": {\"command\": []}}") is .Err(_)
+    // JSON numbers may not have leading zeros; plain 0 still works.
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"port\": 01}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"port\": 0}") is .Ok(_)
+}
+
+test "negative: validate catches copies workdir args and formats" {
+    let m = sample()
+    m.binary_source = ".env"
+    assert codes(validate_manifest(m, true)).contains("binary.source")
+    let m2 = sample()
+    m2.extra_copies.push("../secret:/app/secret")
+    assert codes(validate_manifest(m2, true)).contains("extra_copies.entry")
+    let m3 = sample()
+    m3.extra_copies.push("assets:relative/dest")
+    assert codes(validate_manifest(m3, true)).contains("extra_copies.entry")
+    let m4 = sample()
+    m4.workdir = "relative"
+    assert codes(validate_manifest(m4, true)).contains("workdir.path")
+    let m5 = sample()
+    m5.entrypoint.push("")
+    assert codes(validate_manifest(m5, true)).contains("entrypoint.arg")
+    let m6 = sample()
+    m6.cmd.push("two\nlines")
+    assert codes(validate_manifest(m6, true)).contains("cmd.arg")
+    let m7 = sample()
+    m7.user = "bad user!"
+    assert codes(validate_manifest(m7, true)).contains("user.format")
+    let m8 = sample()
+    m8.user = "root:root"
+    assert codes(validate_manifest(m8, true)).contains("user.root")
+    let m9 = sample()
+    m9.user = "00"
+    assert codes(validate_manifest(m9, true)).contains("user.root")
+    let m10 = sample()
+    m10.version = "1.4.2 beta"
+    assert codes(validate_manifest(m10, true)).contains("version.format")
+    let m11 = sample()
+    m11.revision = "not-a-commit!"
+    assert codes(validate_manifest(m11, true)).contains("revision.format")
+    let m12 = sample()
+    m12.source = "http://github.com/example/shop-api"
+    assert codes(validate_manifest(m12, true)).contains("source.uri")
+    let m13 = sample()
+    m13.created = "2026-02-30T00:00:00Z"
+    assert codes(validate_manifest(m13, true)).contains("created.format")
+    let m14 = sample()
+    m14.created = "2026-12-31"
+    assert codes(validate_manifest(m14, true)).contains("created.format")
+    let m15 = sample()
+    m15.secret_refs = ["db:-bad-key"]
+    assert codes(validate_manifest(m15, true)).contains("secret.ref")
+    let m16 = sample()
+    m16.env.insert("DATABASE_URL", "postgres://u:p@host/db")
+    assert codes(validate_manifest(m16, true)).contains("env.secret_literal")
+    let m17 = sample()
+    m17.env.insert("AWS_ACCESS_KEY", "AKIAEXAMPLE")
+    assert codes(validate_manifest(m17, true)).contains("env.secret_literal")
+    let m18 = sample()
+    m18.env.insert("SENTRY_DSN", "https://x@example.com/1")
+    assert codes(validate_manifest(m18, true)).contains("env.secret_literal")
+    assert validate_manifest(sample(), true).is_empty()
+}
+
+test "negative: healthcheck renderers validate port and binary" {
+    let h = Healthcheck.http("/healthz", 0)
+    assert dockerfile_healthcheck(h, "/usr/local/bin/app", 0) is .Err(_)
+    assert dockerfile_healthcheck(h, "/usr/local/bin/app", 70000) is .Err(_)
+    assert compose_healthcheck(h, "relative/app", 8080) is .Err(_)
+    assert k8s_probes(h, "/usr/local/bin/app", 70000) is .Err(_)
+    let probes = ok_text(k8s_probes(Healthcheck.http("/healthz?ready=1&x=:y", 8080), "/usr/local/bin/app", 8080))
+    assert probes.contains("path: \"/healthz?ready=1&x=:y\"")
+    assert !is_image_ref("example.com/a_-b:v1")
+    assert !is_image_ref("example.com/a___b:v1")
+    assert is_image_ref("example.com/a__b:v1")
+}
+
+// ---------- negative tests: differential probe fixes ----------
+
+test "negative: dockerfile dollar expansion refused in unquoted fields" {
+    // USER / WORKDIR / COPY / binary_path are rendered unquoted:
+    // a "$VAR" there is Dockerfile variable expansion, so a root
+    // check on the literal text alone is a bypass.
+    let u = sample()
+    u.user = "$$APP_USER"
+    assert dockerfile(u) is .Err(_)
+    assert oci_config_json(u) is .Err(_)
+    let u2 = sample()
+    u2.user = "${"$"}{ROOT_USER:-root}"
+    assert dockerfile(u2) is .Err(_)
+    let w = sample()
+    w.workdir = "$$HOME/app"
+    assert dockerfile(w) is .Err(_)
+    let c = sample()
+    c.binary_source = "$$SRC/app"
+    assert dockerfile(c) is .Err(_)
+    let c2 = sample()
+    c2.extra_copies.push("assets:$$DEST/assets")
+    assert dockerfile(c2) is .Err(_)
+    let c3 = sample()
+    c3.extra_copies.push("$$SRC:/app/assets")
+    assert dockerfile(c3) is .Err(_)
+    let b = sample()
+    b.binary_path = "/usr/local/bin/$$APP"
+    assert dockerfile(b) is .Err(_)
+    assert codes(validate_manifest(b, true)).contains("binary.path")
+    // Quoted contexts keep working: ENV values are escaped.
+    let e = sample()
+    e.env.insert("GREETING", "hi $$HOME")
+    assert dockerfile(e) is .Ok(_)
+}
+
+test "negative: workdir generator validates traversal and flags" {
+    for bad in ["../../etc", "/app/../../etc", "/app --chown=root",
+        "relative/path", "/app/./sub", "/app//sub", "/app\\sub"] {
+        let m = sample()
+        m.workdir = bad.clone()
+        assert dockerfile(m) is .Err(_)
+        assert oci_config_json(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("workdir.path")
+    }
+    let ok = sample()
+    ok.workdir = "/srv/app"
+    assert dockerfile(ok) is .Ok(_)
+}
+
+test "negative: copy source glob and dot cannot drag in secrets" {
+    for bad in ["*", ".", "./assets", "assets/*", "*.pem", "certs/*.pem",
+        "id_rsa", "keys/id_rsa.pub", "id_ed25519", ".ENV", "config/.Env.Prod",
+        ".envrc", ".git/config", ".ssh/config", "app.key", "tls.p12",
+        "my-secret.txt", "credentials.json", "assets/**", "a?.txt",
+        "assets/[a-z].txt", "~/app", "assets//x"] {
+        let m = sample()
+        m.binary_source = bad.clone()
+        assert dockerfile(m) is .Err(_)
+        let m2 = sample()
+        m2.extra_copies.push("${bad}:/app/x")
+        assert dockerfile(m2) is .Err(_)
+        assert codes(validate_manifest(m2, true)).contains("extra_copies.entry")
+    }
+    let ok = sample()
+    ok.extra_copies.push("assets/:/app/assets")
+    assert dockerfile(ok) is .Ok(_)
+}
+
+test "negative: copy dest traversal and system paths refused" {
+    for bad in ["/usr/../etc/passwd", "/etc/passwd", "/etc/cron.d/x",
+        "/bin/sh", "/usr/bin/app", "/usr/lib/libc.so", "/proc/self/mem",
+        "/root/.ssh/authorized_keys", "/", "/app/../../etc/passwd",
+        "/ETC/passwd", "/app/assets --chown=root"] {
+        let m = sample()
+        m.extra_copies.push("assets:${bad}")
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("extra_copies.entry")
+    }
+    let b = sample()
+    b.binary_path = "/etc/passwd"
+    assert dockerfile(b) is .Err(_)
+    assert oci_config_json(b) is .Err(_)
+    let ok = sample()
+    ok.extra_copies.push("assets:/usr/local/share/assets")
+    assert dockerfile(ok) is .Ok(_)
+}
+
+test "negative: rollback green gate shell-quotes path and binary" {
+    let m = sample()
+    m.health = Healthcheck.http("/healthz?ready=1&x=:y", 0)
+    let bg = match rollback_plan(m, "app@${digest_a()}", "app@${digest_b()}", "blue-green") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    let text = render_rollback_plan(bg)
+    // Both arguments single-quoted: the & cannot background a
+    // second shell command.
+    assert text.contains("-- '/usr/local/bin/app' --healthcheck 'http://127.0.0.1:8080/healthz?ready=1&x=:y'")
+    let evil = sample()
+    evil.health = Healthcheck.http("/healthz;id", 0)
+    let bg2 = match rollback_plan(evil, "app@${digest_a()}", "app@${digest_b()}", "blue-green") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    assert render_rollback_plan(bg2).contains("--healthcheck 'http://127.0.0.1:8080/healthz;id'")
+    let bad_binary = sample()
+    bad_binary.binary_path = "/usr/local/bin/app;id"
+    assert rollback_plan(bad_binary, "app@${digest_a()}", "app@${digest_b()}", "blue-green") is .Err(_)
+    let dollar_binary = sample()
+    dollar_binary.binary_path = "/usr/local/bin/$$APP"
+    assert rollback_plan(dollar_binary, "app@${digest_a()}", "app@${digest_b()}", "canary") is .Err(_)
+}
+
+test "negative: secret literals by name value label and ref" {
+    for name in ["SIGNING_KEY", "MY_PASSWD", "REDIS_URL", "BASIC_AUTH",
+        "DB_PWD", "ENCRYPTION_KEY", "AMQP_URL"] {
+        let m = sample()
+        m.env.insert(name.clone(), "literal-value")
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("env.secret_literal")
+    }
+    // Credential-shaped values are refused under innocent names.
+    let url = sample()
+    url.env.insert("CACHE_ENDPOINT", "redis://:hunter2@cache:6379/0")
+    assert dockerfile(url) is .Err(_)
+    assert codes(validate_manifest(url, true)).contains("env.secret_literal")
+    let aws = sample()
+    aws.env.insert("REGION_HINT", "AKIAIOSFODNN7EXAMPLE")
+    assert dockerfile(aws) is .Err(_)
+    assert oci_config_json(aws) is .Err(_)
+    // Labels are published with the image: no secrets there either.
+    let label = sample()
+    label.labels.insert("note", "AKIAIOSFODNN7EXAMPLE")
+    assert dockerfile(label) is .Err(_)
+    assert codes(validate_manifest(label, true)).contains("label.secret")
+    let label2 = sample()
+    label2.labels.insert("db.password", "hunter2")
+    assert dockerfile(label2) is .Err(_)
+    // A secret_ref carrying the literal key itself is not a ref.
+    let ref = sample()
+    ref.secret_refs = ["db:AKIAIOSFODNN7EXAMPLE"]
+    assert dockerfile(ref) is .Err(_)
+    assert codes(validate_manifest(ref, true)).contains("secret.ref")
+    // Innocent lookalikes still pass.
+    let ok = sample()
+    ok.env.insert("MONKEY", "banana")
+    ok.env.insert("AUTHOR", "team")
+    ok.env.insert("SIGNING_PUBLIC_KEY", "ssh-ed25519 AAAA")
+    ok.env.insert("DOCS_URL", "https://example.com/docs")
+    assert dockerfile(ok) is .Ok(_)
+    assert validate_manifest(ok, true).is_empty()
+}
+
+test "negative: oci label spoof cannot override manifest fields" {
+    let m = sample()
+    m.version = ""
+    m.labels.insert("org.opencontainers.image.version", "9.9.9-spoof")
+    m.labels.insert("Org.Opencontainers.Image.Title", "spoofed")
+    let labels = oci_labels(m)
+    assert (labels.lookup("org.opencontainers.image.version") ?? "") == ""
+    assert (labels.lookup("org.opencontainers.image.title") ?? "") == "shop-api"
+    assert dockerfile(m) is .Err(_)
+    assert oci_config_json(m) is .Err(_)
+    assert codes(validate_manifest(m, true)).contains("label.reserved")
+    // The manifest field itself still emits the real label.
+    let ok = sample()
+    ok.labels.insert("team", "platform")
+    assert (oci_labels(ok).lookup("org.opencontainers.image.version") ?? "") == "1.4.2"
+    assert dockerfile(ok) is .Ok(_)
+}
+
+test "negative: mutable tag case variants refused" {
+    for tag in ["Latest", "LATEST", "lAtEsT"] {
+        let m = sample()
+        m.base_image = "debian:${tag}"
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("base.latest")
+        let m2 = sample()
+        m2.image = "registry.example.com/shop-api:${tag}"
+        assert codes(validate_manifest(m2, true)).contains("image.latest")
+    }
+    let pinned = sample()
+    pinned.base_image = "debian:Latest@${digest_a()}"
+    assert dockerfile(pinned) is .Ok(_)
+}
+
+test "negative: entrypoint cmd and user flag group zero" {
+    let empty_arg = sample()
+    empty_arg.entrypoint = [""]
+    assert dockerfile(empty_arg) is .Err(_)
+    assert oci_config_json(empty_arg) is .Err(_)
+    let newline_cmd = sample()
+    newline_cmd.cmd.push("serve\nRUN id")
+    assert dockerfile(newline_cmd) is .Err(_)
+    assert oci_config_json(newline_cmd) is .Err(_)
+    assert codes(validate_manifest(newline_cmd, true)).contains("cmd.arg")
+    let empty_cmd = sample()
+    empty_cmd.cmd.push("")
+    assert dockerfile(empty_cmd) is .Err(_)
+    for bad_user in ["--root", "-u", "10001:0", "10001:root",
+        "10001:00", "ROOT", "Root:Root", "0:10001", "app:0"] {
+        let m = sample()
+        m.user = bad_user.clone()
+        assert dockerfile(m) is .Err(_)
+        assert oci_config_json(m) is .Err(_)
+    }
+    let group = sample()
+    group.user = "10001:0"
+    assert codes(validate_manifest(group, true)).contains("user.root")
+    let flag = sample()
+    flag.user = "--chown=root"
+    assert codes(validate_manifest(flag, true)).contains("user.format")
+    let ok = sample()
+    ok.user = "app:app"
+    assert dockerfile(ok) is .Ok(_)
 }

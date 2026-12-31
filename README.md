@@ -12,10 +12,22 @@ this package the facts (image references, layer digests, domains).
 
 ## Install
 
-Vendor the package and add it as a path dependency in `package.blood`:
+This package is a library (no `entry`, `caps: []`); the demo program
+lives in `examples/`. It is **not tagged or published yet** — the
+local release gate is prepared (see [RELEASE-GATE.md](RELEASE-GATE.md))
+and the publish path after final approval is git tag → bloodbank →
+blood.supply. Once the `v0.1.0` tag exists, install with:
+
+```bash
+blood pkg add github:0xLulzSec/bloodstack-deploy@v0.1.0 --name bloodstack_deploy
+```
+
+Or vendor the package inside your checkout as a workspace member and
+add it as a path dependency in `package.blood` (path dependencies
+outside the checkout are refused by the toolchain):
 
 ```blood
-Dep { name: "bloodstack_deploy", source: .Path("../bloodstack-deploy") }
+Dep { name: "bloodstack_deploy", source: .Path { path: "vendor/bloodstack-deploy" }, caps: [] }
 ```
 
 Tested with Blood toolchain 0.0.28.
@@ -55,7 +67,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 ```
 
-Run the bundled demo with `blood run` in this directory: it names a
+Run the bundled demo with `cd examples && blood run`: it names a
 preview environment, validates a production manifest, and prints the
 Dockerfile, OCI config, and a canary rollback plan.
 
@@ -65,10 +77,10 @@ Dockerfile, OCI config, and a canary rollback plan.
 
 | Field | Example |
 |---|---|
-| `env_name` / `namespace_name` | `preview-shop-api-pr-42-feat-user-profile` |
-| `hostname` | `preview-shop-api-pr-42-feat-user-profile.preview.example.com` |
+| `env_name` / `namespace_name` | `preview-shop-api-pr-42-feat-user-profile-<hash8>` |
+| `hostname` | `preview-shop-api-pr-42-feat-user-profile-<hash8>.preview.example.com` |
 | `url` | `https://…preview.example.com` |
-| `image_tag` | `preview-shop-api-pr-42-feat-user-profile-54e83c97` |
+| `image_tag` | `preview-shop-api-pr-42-feat-user-profile-<hash8>` |
 
 - Branch names are slugified (lowercase, dashes, no leading/trailing
   dash). A pull-request number, when given, is embedded as `pr-<n>`.
@@ -77,8 +89,10 @@ Dockerfile, OCI config, and a canary rollback plan.
   two long branches sharing a prefix still get different
   environments. The hash is FNV-1a — deterministic name
   disambiguation, not a security digest.
-- `image_tag` always carries that hash, so a rebuilt preview never
-  silently reuses another branch's tag.
+- `env_name`, `hostname`, and `image_tag` always carry a hash of the
+  **original** app/branch/pr identity, so branches that slugify alike
+  (`feat/user`, `feat-user`, `feat_user`, `Feat/User`) never share a
+  namespace, hostname, or tag. Hostnames over 253 bytes are refused.
 - `image_tag_for(branch, commit)` makes build tags such as
   `feat-login-0123456789ab`.
 - `is_preview_expired(created_unix, ttl_hours, now_unix)` supports
@@ -151,10 +165,18 @@ liveness restarts the container.
   (previews get warnings instead); a mutable base image warns.
 - Port, replicas, CPU, and memory ranges; privileged ports and
   single-replica production warn.
-- Env names are valid; secret-looking variables
-  (`*_PASSWORD`, `*_SECRET`, `*_TOKEN`, `*_API_KEY`, `*_PRIVATE_KEY`)
-  holding literal values are errors — use `secret_refs`
-  (`"name"` or `"name:key"`, duplicates refused).
+- Env names are valid; secret-looking variables (`*PASSWORD*`,
+  `*SECRET*`, `*TOKEN*`, `*API_KEY*`, `*PRIVATE_KEY*`,
+  `*ACCESS_KEY*`, `DATABASE_URL`, `*_DSN`) holding literal values
+  are errors — use `secret_refs` (`"name"` or `"name:key"` with a
+  strict key charset, duplicates refused).
+- `binary_source` / `extra_copies` are safe relative build-context
+  paths (never `.env*`, never `..`), `workdir` is absolute,
+  entrypoint/cmd arguments are non-empty single-line strings, and
+  `user` is `name[:group]` or `uid[:gid]`.
+- `version` is a space-free label, `revision` is 7–64 hex (a commit
+  id), `source` is an `https://` URI, and `created` is strict UTC
+  RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) naming a real date.
 - Domain is a hostname; preview TTL is at most 720h (warning past
   168h, and when a preview has no TTL at all).
 - Healthcheck validity and port agreement, non-root user (error in
@@ -163,9 +185,16 @@ liveness restarts the container.
 
 Manifests round-trip through JSON: `manifest_to_json(m)` and
 `parse_manifest_json(text)`. The parser is strict — duplicate keys,
-unknown fields, wrong types, fractional or negative numbers for
-integer fields, and trailing content are errors, never silent
-defaults. See [examples/manifest.json](examples/manifest.json).
+unknown fields, wrong types, fractional, negative, or leading-zero
+numbers for integer fields, invalid UTF-8, an explicitly empty
+`entrypoint`, and trailing content are errors. A field that is
+present is never silently replaced; a field that is absent takes
+the documented `Manifest.new` default (base
+`debian:bookworm-slim`, port 8080, 1 replica, 250m CPU, 256 MiB,
+72h preview TTL, user `10001:10001`, workdir `/app`, entrypoint
+`/usr/local/bin/app`, `amd64`/`linux`). The format carries
+`schema_version` (only `1` exists; anything else is refused, absent
+means 1). See [examples/manifest.json](examples/manifest.json).
 
 ## Rollback plans
 
@@ -180,11 +209,21 @@ with strategy `canary`, `blue-green`, or `recreate` returns ordered
 - Every plan freezes deploys, snapshots the current deployment,
   health-gates the previous version, and unfreezes while recording
   what was rolled back from.
+- `blue-green` health-gates the green deployment itself (exec into
+  green) **before** switching traffic — never the production domain,
+  which still serves the old version. `canary` pauses the rollout
+  for its health gate before resuming; `recreate` scales to zero
+  first. Every gate step carries its failure branch (stop, keep the
+  freeze, `rollout undo`). Domain and port are validated, so a
+  manifest cannot inject shell into the plan.
 - Commands assume `kubectl`, a deployment and service named after
   `app`, and a container named `app`. `blue-green` additionally
   assumes a `<app>-green` deployment and a `version` service selector
-  label. Adapt the commands to your platform before running them;
-  this package generates the plan, it does not execute it.
+  label. `rollback_plan` uses your current kubectl namespace;
+  `rollback_plan_in_namespace(..., "prod")` pins every command with
+  `-n prod` and refuses an empty/invalid namespace. Adapt the
+  commands to your platform before running them; this package
+  generates the plan, it does not execute it.
 
 ## API summary
 
@@ -195,15 +234,47 @@ with strategy `canary`, `blue-green`, or `recreate` returns ordered
 | Generation | `dockerfile`, `dockerignore`, `oci_config_json`, `oci_labels`, `oci_annotations`, `json_escape` |
 | Health | `Healthcheck.http`, `Healthcheck.exec`, `validate_healthcheck`, `healthcheck_command`, `dockerfile_healthcheck`, `compose_healthcheck`, `k8s_probes` |
 | Manifest | `Manifest.new`, `validate_manifest`, `has_errors`, `format_issues`, `parse_manifest_json`, `manifest_to_json` |
-| Rollback | `rollback_plan`, `render_rollback_plan` |
+| Rollback | `rollback_plan`, `rollback_plan_in_namespace`, `render_rollback_plan` |
+
+## Fail-closed input rules (breaking)
+
+Inputs that used to slip through are now refused by the
+generators and `validate_manifest`:
+
+- No `$` variable expansion, spaces, or flags in unquoted
+  Dockerfile fields (`USER`, `WORKDIR`, `COPY` paths,
+  `binary_path`); no traversal (`../../etc`, `/usr/../etc`) and
+  no copy destinations in system directories (`/etc/passwd`,
+  `/bin`, `/usr/lib`, ...). Install under `/usr/local`, `/opt`,
+  `/srv`, or the app directory instead.
+- Copy sources name specific files: no globs (`*`, `*.pem`), no
+  `.`/`./` whole-context copies, and no secret files in any case
+  (`.ENV`, `id_rsa`, `*.key`, `credentials`, names containing
+  `secret`/`password`). Copy a named directory (`assets`) rather
+  than `.` or `assets/*`.
+- The user must be `name[:group]` or `uid[:gid]` with a non-root
+  user **and** group (`10001:0` and flag-like users are refused);
+  entrypoint/cmd arguments must be non-empty and single-line.
+- Secret literals are refused by name (`SIGNING_KEY`,
+  `MY_PASSWD`, `REDIS_URL`, `BASIC_AUTH`, ...), by
+  credential-shaped value (AWS access keys, known token
+  prefixes, URL userinfo such as `redis://:pass@host`) in env
+  values and labels, and as literal `secret_refs` values. Use
+  `secret_refs` for everything secret; labels are published.
+- Custom `org.opencontainers.*` labels are refused (and dropped
+  by `oci_labels`): version/revision/source/created/title come
+  only from the manifest fields.
+- Mutable image tags are refused in any case (`latest`,
+  `Latest`, `LATEST`) for base images and production images.
 
 ## Tests
 
 ```bash
-blood test
+blood test --release
+scripts/release-gate.sh --with-tests
 ```
 
-35 tests cover naming and truncation collisions, image-reference
+53 tests cover naming and truncation collisions, image-reference
 parsing, healthcheck validation and all three renderers, Dockerfile
 escaping/injection refusal, OCI config, production vs preview
 validation rules, secret handling, all rollback strategies and their

@@ -50,6 +50,9 @@ pub fn Healthcheck.exec(command: Vec<str>) -> Healthcheck {
 }
 
 pub struct Manifest {
+    // Manifest JSON schema version; only 1 exists. parse_manifest_json
+    // refuses any other value instead of guessing at a future format.
+    pub schema_version: u64
     pub app: str
     pub image: str
     pub base_image: str
@@ -83,6 +86,7 @@ pub fn Manifest.new(app: str, image: str) -> Manifest {
     let entry = Vec.new<str>()
     entry.push("/usr/local/bin/app")
     Manifest {
+        schema_version: 1,
         app: app.clone(),
         image: image.clone(),
         base_image: "debian:bookworm-slim",
@@ -537,7 +541,9 @@ pub fn is_image_ref(ref: str) -> bool {
                 i = i + 1
             }
             if part.contains("..") || part.contains(".-") || part.contains("-.")
-                || part.contains("._") || part.contains("_.") {
+                || part.contains("._") || part.contains("_.")
+                || part.contains("_-") || part.contains("-_")
+                || part.contains("___") {
                 return false
             }
             let first = part.byte(0)
@@ -569,8 +575,9 @@ pub fn validate_healthcheck(h: Healthcheck) -> Vec<Issue> {
     if has_path && !h.path.starts_with("/") {
         out.push(issue("error", "health.path", "health.path", "health path must start with /: ${h.path}"))
     }
-    if contains_newline(h.path) || h.path.contains(" ") {
-        out.push(issue("error", "health.path", "health.path", "health path must not contain spaces or newlines"))
+    if has_control(h.path) || h.path.contains(" ")
+        || h.path.contains("\\") || h.path.contains("`") {
+        out.push(issue("error", "health.path", "health.path", "health path must not contain spaces, controls, backslashes, or backticks"))
     }
     if h.port > 65535 {
         out.push(issue("error", "health.port", "health.port", "health port out of range: ${h.port}"))
@@ -591,7 +598,7 @@ pub fn validate_healthcheck(h: Healthcheck) -> Vec<Issue> {
         out.push(issue("error", "health.retries", "health.retries", "retries must be 1..20"))
     }
     for arg in h.command {
-        if arg.is_empty() || contains_newline(arg) {
+        if arg.is_empty() || has_control(arg) {
             out.push(issue("error", "health.command", "health.command", "health command arguments must be non-empty single-line strings"))
         }
     }
@@ -612,16 +619,31 @@ pub fn healthcheck_command(h: Healthcheck, binary_path: str, app_port: u64) -> V
     out
 }
 
-pub fn dockerfile_healthcheck(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str, str> {
+fn healthcheck_render_gate(h: Healthcheck, binary_path: str, app_port: u64) -> Result<(), str> {
     let issues = validate_healthcheck(h)
     if has_errors(issues) { return .Err(format_issues(issues)) }
+    if app_port > 65535 { return .Err("app_port out of range: ${app_port}") }
+    if h.command.is_empty() {
+        if h.port == 0 && app_port == 0 {
+            return .Err("healthcheck needs a port: set health.port or app_port")
+        }
+        if !is_abs_clean_path(binary_path) {
+            return .Err("binary_path must be a clean absolute path without spaces, $, or .. : ${binary_path}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn dockerfile_healthcheck(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str, str> {
+    let gate = healthcheck_render_gate(h, binary_path, app_port)
+    if gate is .Err(msg) { return .Err(msg.clone()) }
     let cmd = healthcheck_command(h, binary_path, app_port)
     .Ok("HEALTHCHECK --interval=${h.interval_s}s --timeout=${h.timeout_s}s --start-period=${h.start_period_s}s --retries=${h.retries} CMD ${json_str_array(cmd)}")
 }
 
 pub fn compose_healthcheck(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str, str> {
-    let issues = validate_healthcheck(h)
-    if has_errors(issues) { return .Err(format_issues(issues)) }
+    let gate = healthcheck_render_gate(h, binary_path, app_port)
+    if gate is .Err(msg) { return .Err(msg.clone()) }
     let cmd = healthcheck_command(h, binary_path, app_port)
     let test_cmd = Vec.new<str>()
     test_cmd.push("CMD")
@@ -632,11 +654,11 @@ pub fn compose_healthcheck(h: Healthcheck, binary_path: str, app_port: u64) -> R
 // Kubernetes liveness + readiness probes. Readiness uses a shorter
 // failure threshold so traffic drains before the container restarts.
 pub fn k8s_probes(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str, str> {
-    let issues = validate_healthcheck(h)
-    if has_errors(issues) { return .Err(format_issues(issues)) }
+    let gate = healthcheck_render_gate(h, binary_path, app_port)
+    if gate is .Err(msg) { return .Err(msg.clone()) }
     let port = if h.port == 0 { app_port } else { h.port }
     if h.command.is_empty() {
-        .Ok("          livenessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${if h.retries < 2 { h.retries } else { 2 }}\n")
+        .Ok("          livenessProbe:\n            httpGet:\n              path: ${json_str(h.path)}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            httpGet:\n              path: ${json_str(h.path)}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${if h.retries < 2 { h.retries } else { 2 }}\n")
     } else {
         let cmd = json_str_array(healthcheck_command(h, binary_path, app_port))
         .Ok("          livenessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${if h.retries < 2 { h.retries } else { 2 }}\n")
@@ -648,6 +670,12 @@ pub fn k8s_probes(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str
 pub fn oci_labels(m: Manifest) -> Map<str, str> {
     let out = Map.new<str, str>()
     for k in sorted_keys(m.labels) {
+        // The org.opencontainers.* namespace is reserved: custom
+        // labels may never spoof version/revision/source/created/
+        // title. Only the manifest fields below emit those keys,
+        // so a spoofed label is dropped here and refused by
+        // validate_manifest / the generators.
+        if is_reserved_label_key(k) { continue }
         out.insert(k.clone(), m.labels.lookup(k) ?? "")
     }
     if !m.version.is_empty() { out.insert("org.opencontainers.image.version", m.version.clone()) }
@@ -686,48 +714,235 @@ fn check_docker_value(field: str, value: str) -> Result<(), str> {
     .Ok(())
 }
 
-fn is_root_user(user: str) -> bool {
-    if user.is_empty() { return true }
-    let first = user.split(":")[0]
-    if first == "root" { return true }
-    if first.is_empty() { return true }
+fn has_control(s: str) -> bool {
     let i: u64 = 0
     loop {
-        if i >= first.len() { break }
-        if first.byte(i) != 48 { return false }
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// "latest" in any case, or no tag at all, is a mutable default.
+// Docker tags are case-sensitive, so Latest/LATEST are distinct
+// tags that exist only to dodge a lowercase check.
+fn is_mutable_tag(tag: str) -> bool {
+    tag.is_empty() || ascii_lower(tag) == "latest"
+}
+
+fn is_reserved_label_key(key: str) -> bool {
+    ascii_lower(key).starts_with("org.opencontainers.")
+}
+
+// A credential-shaped literal, wherever it is smuggled: an AWS
+// access key id (AKIA/ASIA + 16), a known token prefix, a private
+// key header, a Bearer token, or a JWT. Names do not matter; a
+// label or secret_ref carrying one of these is a leaked secret.
+fn looks_like_credential_value(v: str) -> bool {
+    if v.contains("-----BEGIN") && v.contains("PRIVATE KEY") {
+        return true
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+        "xoxs-", "sk_live_", "rk_live_"] {
+        if v.contains(prefix) { return true }
+    }
+    if ascii_lower(v).contains("bearer ") && v.len() >= 17 {
+        return true
+    }
+    if v.starts_with("eyJ") && v.contains(".") { return true }
+    // AKIA/ASIA followed by 16 uppercase alphanumerics, anywhere.
+    let i: u64 = 0
+    loop {
+        if i + 20 > v.len() { break }
+        let head = v[i..i + 4]
+        if head == "AKIA" || head == "ASIA" {
+            let ok = true
+            let j: u64 = 4
+            loop {
+                if j >= 20 { break }
+                let b = v.byte(i + j)
+                if !is_upper(b) && !is_digit(b) { ok = false }
+                j = j + 1
+            }
+            if ok { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Any URL userinfo (scheme://user[:pass]@host) in a literal value
+// is a credential, whatever the variable is called: REDIS_URL,
+// AMQP_URL, a git remote with a token, and so on.
+fn value_has_url_credentials(v: str) -> bool {
+    let at = v.find("://") ?? v.len()
+    if at >= v.len() { return false }
+    let rest = v[at + 3..v.len()].clone()
+    let end = rest.len()
+    for sep in ["/", "?", "#"] {
+        let cut = rest.find(sep) ?? rest.len()
+        if cut < end { end = cut }
+    }
+    rest[0..end].contains("@")
+}
+
+fn secret_value_error(v: str) -> bool {
+    looks_like_credential_value(v) || value_has_url_credentials(v)
+}
+
+fn is_root_part(part: str) -> bool {
+    if part.is_empty() { return true }
+    if ascii_lower(part) == "root" { return true }
+    let i: u64 = 0
+    loop {
+        if i >= part.len() { break }
+        if part.byte(i) != 48 { return false }
         i = i + 1
     }
     true
 }
 
-// A build-context source path is safe only as a clean relative path:
-// no leading dash (COPY flag smuggling), no absolute path, no ".."
-// component, and never an env/secret file.
+fn is_root_user(user: str) -> bool {
+    if user.is_empty() { return true }
+    is_root_part(user.split(":")[0])
+}
+
+// A non-root uid with the root group (10001:0, 10001:root) still
+// gets group-root file access; refuse it like a root user.
+fn has_root_group(user: str) -> bool {
+    let parts = user.split(":")
+    parts.len() == 2 && is_root_part(parts[1])
+}
+
+// A build-context source path is safe only as a clean relative
+// path naming specific files: no leading dash (COPY flag
+// smuggling), no absolute path, no "." or ".." component (COPY .
+// drags the whole context, .env included, into the image), no
+// glob characters (*, ?, [], {} would expand over secret files),
+// no "$" (Dockerfile variable expansion), no ":", and never an
+// env/secret/key file in any case (.ENV, *.pem, id_rsa, ...).
 fn is_safe_copy_source(src: str) -> bool {
     if src.is_empty() || src.starts_with("-") || src.starts_with("/")
-        || src.contains(" ") || contains_newline(src) || src.contains("\\") {
+        || src.contains(" ") || has_control(src) || src.contains("\\")
+        || src.contains("$") || src.contains(":") || src.contains("*")
+        || src.contains("?") || src.contains("[") || src.contains("]")
+        || src.contains("{") || src.contains("}") || src.contains("//") {
         return false
     }
-    for part in src.split("/") {
-        if part == ".." || part == ".env" || part.starts_with(".env.") {
+    let parts = src.split("/")
+    let idx: u64 = 0
+    loop {
+        if idx >= parts.len() { break }
+        let part = parts[idx]
+        idx = idx + 1
+        if part.is_empty() {
+            // One trailing slash (a directory copy) is fine.
+            if idx == parts.len() && src.ends_with("/") { continue }
+            return false
+        }
+        if part == ".." || part == "." || part.starts_with("~") {
+            return false
+        }
+        let lower = ascii_lower(part)
+        if lower == ".env" || lower.starts_with(".env.")
+            || lower == ".envrc" || lower == ".git" || lower == ".ssh"
+            || lower == ".aws" || lower == ".gnupg" || lower == ".docker"
+            || lower == ".kube" || lower == ".netrc" || lower == ".npmrc"
+            || lower == ".pypirc" || lower == "credentials"
+            || lower == ".credentials" {
+            return false
+        }
+        for key_name in ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"] {
+            if lower == key_name || lower.starts_with("${key_name}.")
+                || lower.starts_with("${key_name}_")
+                || lower.starts_with("${key_name}-") {
+                return false
+            }
+        }
+        for suffix in [".pem", ".key", ".p12", ".pfx", ".keystore",
+            ".jks", ".kdbx"] {
+            if lower.ends_with(suffix) { return false }
+        }
+        if lower.contains("secret") || lower.contains("credential")
+            || lower.contains("password") || lower.contains("passwd") {
             return false
         }
     }
     true
 }
 
+// Shared fail-closed gate for both generators. Everything rendered
+// unquoted into a Dockerfile (USER, WORKDIR, COPY paths) or into
+// OCI config must be a plain literal: no "$" expansion, no flag
+// smuggling, no root user or group, no reserved OCI label spoof,
+// no literal secret in env, labels, or secret_refs, and a
+// non-empty single-line entrypoint/cmd.
 fn generator_gate(m: Manifest) -> Result<(), str> {
-    if is_root_user(m.user) {
-        return .Err("user must be a non-root user, not: ${m.user}")
+    if !is_user_spec(m.user) {
+        return .Err("user must be name[:group] or uid[:gid], not: ${m.user}")
+    }
+    if is_root_user(m.user) || has_root_group(m.user) {
+        return .Err("user must be a non-root user and group, not: ${m.user}")
+    }
+    if !m.workdir.is_empty() && !is_abs_clean_path(m.workdir) {
+        return .Err("workdir must be a clean absolute path without spaces, $, or .. : ${m.workdir}")
+    }
+    if !is_safe_dest_path(m.binary_path) {
+        return .Err("binary_path must be a clean absolute install path outside system directories: ${m.binary_path}")
+    }
+    if m.entrypoint.is_empty() {
+        return .Err("entrypoint is empty")
+    }
+    for arg in m.entrypoint {
+        if arg.is_empty() || has_control(arg) {
+            return .Err("entrypoint arguments must be non-empty single-line strings")
+        }
+    }
+    for arg in m.cmd {
+        if arg.is_empty() || has_control(arg) {
+            return .Err("cmd arguments must be non-empty single-line strings")
+        }
     }
     for k in sorted_keys(m.env) {
         let v = m.env.lookup(k) ?? ""
+        if !is_env_name(k) {
+            return .Err("invalid environment variable name: ${k}")
+        }
+        if has_control(v) {
+            return .Err("env.${k} must be single-line")
+        }
         if looks_secret(k) && !v.is_empty() {
             return .Err("env.${k} holds a literal secret; use secret_refs instead")
         }
+        if secret_value_error(v) {
+            return .Err("env.${k} holds a credential-shaped literal; use secret_refs instead")
+        }
     }
     for k in sorted_keys(m.labels) {
+        let v = m.labels.lookup(k) ?? ""
         if !is_label_key(k) { return .Err("invalid label key: ${k}") }
+        if is_reserved_label_key(k) {
+            return .Err("label key is in the reserved org.opencontainers.* namespace: ${k}")
+        }
+        if has_control(v) {
+            return .Err("label ${k} must be single-line")
+        }
+        if (looks_secret(k) && !v.is_empty()) || secret_value_error(v) {
+            return .Err("label ${k} holds a literal secret; labels are published with the image")
+        }
+    }
+    for ref in m.secret_refs {
+        let parts = ref.split(":")
+        let key_ok = if parts.len() == 1 { true } else if parts.len() == 2 {
+            is_secret_key(parts[1])
+        } else { false }
+        if !is_dns_label(parts[0]) || !key_ok || has_control(ref)
+            || ref.contains(" ") || looks_like_credential_value(ref) {
+            return .Err("secret reference must be \"name\" or \"name:key\", never a literal credential: ${ref}")
+        }
     }
     .Ok(())
 }
@@ -741,15 +956,15 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
     if gate is .Err(msg) { return .Err(msg.clone()) }
     if m.base_image.is_empty() { return .Err("base_image is empty") }
     if is_image_ref(m.base_image) && !is_pinned_image(m.base_image)
-        && (image_tag(m.base_image) == "latest" || image_tag(m.base_image).is_empty()) {
+        && is_mutable_tag(image_tag(m.base_image)) {
         return .Err("base_image must carry a version tag or digest, not a mutable default: ${m.base_image}")
     }
     if !is_image_ref(m.base_image) { return .Err("base_image is not a valid image reference: ${m.base_image}") }
     if !is_safe_copy_source(m.binary_source) {
         return .Err("binary_source must be a clean relative build-context path: ${m.binary_source}")
     }
-    if !m.binary_path.starts_with("/") || contains_newline(m.binary_path) || m.binary_path.contains(" ") {
-        return .Err("binary_path must be an absolute path without spaces: ${m.binary_path}")
+    if !is_safe_dest_path(m.binary_path) {
+        return .Err("binary_path must be a clean absolute install path outside system directories: ${m.binary_path}")
     }
     if m.port == 0 || m.port > 65535 { return .Err("port out of range: ${m.port}") }
     if m.entrypoint.is_empty() { return .Err("entrypoint is empty") }
@@ -774,7 +989,8 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
         }
         let src = extra[0..at]
         let dst = extra[at + 1..extra.len()]
-        if contains_newline(extra) || !is_safe_copy_source(src) || !dst.starts_with("/") || dst.contains(" ") || dst.contains("..") {
+        if has_control(extra) || !is_safe_copy_source(src)
+            || !is_safe_dest_path(dst) {
             return .Err("extra_copies entry is not a safe copy: ${extra}")
         }
         out.push_str("COPY ${src} ${dst}\n")
@@ -806,7 +1022,7 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
 }
 
 pub fn dockerignore() -> str {
-    "# Generated by bloodstack-deploy.\n.git\n.github\n*.md\n.env\n.env.*\n!.env.example\n*.wal\n*.log\ntarget\nnode_modules\n.DS_Store\n"
+    "# Generated by bloodstack-deploy.\n.git\n.github\n*.md\n.env\n.env.*\n!.env.example\n.envrc\n*.pem\n*.key\n*.p12\n*.pfx\nid_rsa*\nid_dsa*\nid_ecdsa*\nid_ed25519*\n.ssh\n.aws\n.gnupg\ncredentials\n.netrc\n.npmrc\n*.wal\n*.log\ntarget\nnode_modules\n.DS_Store\n"
 }
 
 // ---------- OCI image config ----------
@@ -925,12 +1141,44 @@ pub fn format_issues(issues: Vec<Issue>) -> str {
     std.text.join(parts, "\n")
 }
 
+// Secret-looking variable/label names, token-aware: SIGNING_KEY,
+// MY_PASSWD, REDIS_URL, BASIC_AUTH, and DB_PWD are secrets;
+// MONKEY and AUTHOR are not. A *_PUBLIC_KEY name is exempt from
+// the bare KEY token (public keys are not secret).
 fn looks_secret(name: str) -> bool {
     let upper = ascii_upper(name)
-    upper.contains("PASSWORD") || upper.contains("SECRET") || upper.contains("TOKEN")
-        || upper.contains("API_KEY") || upper.contains("PRIVATE_KEY")
-        || upper.contains("ACCESS_KEY") || upper == "DATABASE_URL"
-        || upper.ends_with("_DSN") || upper == "DSN"
+    if upper.contains("PASSWORD") || upper.contains("PASSWD")
+        || upper.contains("SECRET") || upper.contains("TOKEN")
+        || upper.contains("API_KEY") || upper.contains("APIKEY")
+        || upper.contains("PRIVATE_KEY") || upper.contains("ACCESS_KEY")
+        || upper.contains("SIGNING_KEY") || upper.contains("ENCRYPTION")
+        || upper.contains("CREDENTIAL") || upper.contains("DATABASE_URL")
+        || upper.contains("REDIS_URL") || upper.contains("AMQP_URL")
+        || upper.contains("MONGODB_URI")
+        || upper.contains("CONNECTION_STRING")
+        || upper.ends_with("_DSN") || upper == "DSN" {
+        return true
+    }
+    for token in upper.split("_") {
+        if token == "PWD" || token == "PASS" || token == "AUTH"
+            || token == "DSN" || token == "PRIVATE" {
+            return true
+        }
+        if token == "KEY" && !upper.contains("PUBLIC") {
+            return true
+        }
+    }
+    // Label keys use dots/dashes instead of underscores.
+    for token in upper.replace(".", "_").replace("-", "_").split("_") {
+        if token == "PWD" || token == "PASS" || token == "AUTH"
+            || token == "DSN" || token == "PRIVATE" {
+            return true
+        }
+        if token == "KEY" && !upper.contains("PUBLIC") {
+            return true
+        }
+    }
+    false
 }
 
 fn ascii_upper(s: str) -> str {
@@ -957,6 +1205,153 @@ fn is_label_key(s: str) -> bool {
     true
 }
 
+fn is_user_part(part: str) -> bool {
+    if part.is_empty() || part.len() > 32 { return false }
+    let all_digit = true
+    let i: u64 = 0
+    loop {
+        if i >= part.len() { break }
+        if !is_digit(part.byte(i)) { all_digit = false }
+        i = i + 1
+    }
+    if all_digit { return true }
+    let first = part.byte(0)
+    if !is_lower(first) && first != 95 { return false }
+    i = 0
+    loop {
+        if i >= part.len() { break }
+        let b = part.byte(i)
+        if !is_lower(b) && !is_digit(b) && b != 95 && b != 45 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn is_user_spec(user: str) -> bool {
+    let parts = user.split(":")
+    if parts.len() < 1 || parts.len() > 2 { return false }
+    for part in parts {
+        if !is_user_part(part) { return false }
+    }
+    true
+}
+
+fn is_secret_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    let first = key.byte(0)
+    if !is_alnum(first) && first != 95 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        let b = key.byte(i)
+        if !is_alnum(b) && b != 95 && b != 45 && b != 46 { return false }
+        i = i + 1
+    }
+    !key.contains("..") && !key.ends_with(".") && !key.ends_with("-")
+}
+
+// Clean absolute path for unquoted Dockerfile/OCI contexts: no
+// spaces (flag smuggling), no "$" (variable expansion), no
+// backslash or control, no "." or ".." component (traversal such
+// as /usr/../etc), no empty component.
+fn is_abs_clean_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains(" ") || has_control(path)
+        || path.contains("\\") || path.contains("$")
+        || path.contains(";") || path.contains("|") || path.contains("&")
+        || path.contains("`") || path.contains("'") || path.contains("\"")
+        || path.contains("(") || path.contains(")") || path.contains("<")
+        || path.contains(">") || path.contains("//") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == ".." || part == "." { return false }
+    }
+    true
+}
+
+// A COPY destination / install path must additionally stay out of
+// system directories: overwriting /etc/passwd, /bin/*, /usr/lib/*
+// and friends from a manifest is never a legitimate deploy.
+fn is_safe_dest_path(path: str) -> bool {
+    if !is_abs_clean_path(path) || path == "/" { return false }
+    let lower = ascii_lower(path)
+    for prefix in ["/etc", "/proc", "/sys", "/dev", "/root", "/boot",
+        "/bin", "/sbin", "/lib", "/lib64", "/usr/bin", "/usr/sbin",
+        "/usr/lib", "/usr/lib64", "/run", "/var/run"] {
+        if lower == prefix || lower.starts_with("${prefix}/") {
+            return false
+        }
+    }
+    true
+}
+
+fn is_version_label(v: str) -> bool {
+    if v.is_empty() || v.len() > 128 { return false }
+    if !is_alnum(v.byte(0)) { return false }
+    let i: u64 = 0
+    loop {
+        if i >= v.len() { break }
+        let b = v.byte(i)
+        if !is_alnum(b) && b != 46 && b != 45 && b != 95 && b != 43 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn is_revision_id(v: str) -> bool {
+    if v.len() < 7 || v.len() > 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= v.len() { break }
+        if !is_hex(v.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn is_source_uri(v: str) -> bool {
+    if !v.starts_with("https://") || v.len() <= 8 || v.contains(" ")
+        || has_control(v) || v.contains("\\") || secret_value_error(v) {
+        return false
+    }
+    let rest = v[8..v.len()].clone()
+    let host = rest.split("/")[0].clone()
+    if host.contains("@") { return false }
+    is_hostname(host.split(":")[0])
+}
+
+// Strict UTC RFC 3339 "YYYY-MM-DDTHH:MM:SSZ" naming a real date.
+fn is_rfc3339_utc(ts: str) -> bool {
+    if ts.len() != 20 { return false }
+    if ts.byte(4) != 45 || ts.byte(7) != 45 || ts.byte(10) != 84
+        || ts.byte(13) != 58 || ts.byte(16) != 58 || ts.byte(19) != 90 {
+        return false
+    }
+    let fields = [0u64, 5, 8, 11, 14, 17]
+    let vals = Vec.new<u64>()
+    for start in fields {
+        let hi = ts.byte(start)
+        let lo = ts.byte(start + 1)
+        if start == 0 {
+            let a = ts.byte(0); let b = ts.byte(1); let c = ts.byte(2); let d = ts.byte(3)
+            if !is_digit(a) || !is_digit(b) || !is_digit(c) || !is_digit(d) { return false }
+            vals.push((a - 48).to_u64() * 1000 + (b - 48).to_u64() * 100
+                + (c - 48).to_u64() * 10 + (d - 48).to_u64())
+        } else {
+            if !is_digit(hi) || !is_digit(lo) { return false }
+            vals.push((hi - 48).to_u64() * 10 + (lo - 48).to_u64())
+        }
+    }
+    let year = vals[0]; let month = vals[1]; let day = vals[2]
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let limit = if month == 2 { if leap { 29 } else { 28 } }
+        else if month == 4 || month == 6 || month == 9 || month == 11 { 30 }
+        else { 31 }
+    if day > limit { return false }
+    vals[3] <= 23 && vals[4] <= 59 && vals[5] <= 59
+}
+
 // Validate a deploy manifest. `production` tightens the rules that
 // preview environments may relax: digest-pinned image, non-root user,
 // at least two replicas (warning), no mutable base image.
@@ -971,7 +1366,7 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
         if production && !is_pinned_image(m.image) {
             out.push(issue("error", "image.unpinned", "image", "production image must be digest-pinned (name@sha256:...)"))
         }
-        if !is_pinned_image(m.image) && (image_tag(m.image) == "latest" || image_tag(m.image).is_empty()) {
+        if !is_pinned_image(m.image) && is_mutable_tag(image_tag(m.image)) {
             let sev = if production { "error" } else { "warning" }
             out.push(issue(sev, "image.latest", "image", "image uses a mutable tag; pin a version or digest"))
         }
@@ -979,7 +1374,7 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
     if !m.base_image.is_empty() {
         if !is_image_ref(m.base_image) {
             out.push(issue("error", "base.ref", "base_image", "base_image is not a valid OCI reference: ${m.base_image}"))
-        } else if !is_pinned_image(m.base_image) && (image_tag(m.base_image) == "latest" || image_tag(m.base_image).is_empty()) {
+        } else if !is_pinned_image(m.base_image) && is_mutable_tag(image_tag(m.base_image)) {
             out.push(issue("warning", "base.latest", "base_image", "base image uses a mutable tag; pin a version or digest"))
         }
     }
@@ -1004,11 +1399,14 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
         if !is_env_name(k) {
             out.push(issue("error", "env.name", "env.${k}", "invalid environment variable name"))
         }
-        if contains_newline(v) {
+        if has_control(v) {
             out.push(issue("error", "env.newline", "env.${k}", "environment values must be single-line"))
         }
         if looks_secret(k) && !v.is_empty() {
             out.push(issue("error", "env.secret_literal", "env.${k}", "secret-looking variable holds a literal value; use secret_refs instead"))
+        }
+        if secret_value_error(v) {
+            out.push(issue("error", "env.secret_literal", "env.${k}", "variable holds a credential-shaped literal (token or URL userinfo); use secret_refs instead"))
         }
     }
     let seen_secrets = Vec.new<str>()
@@ -1016,10 +1414,11 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
         let parts = ref.split(":")
         let name = parts[0]
         let key_ok = if parts.len() == 1 { true } else if parts.len() == 2 {
-            !parts[1].is_empty() && is_env_name(parts[1].replace("-", "_").replace(".", "_"))
+            is_secret_key(parts[1])
         } else { false }
-        if !is_dns_label(name) || !key_ok || contains_newline(ref) || ref.contains(" ") {
-            out.push(issue("error", "secret.ref", "secret_refs", "secret reference must be \"name\" or \"name:key\": ${ref}"))
+        if !is_dns_label(name) || !key_ok || has_control(ref)
+            || ref.contains(" ") || looks_like_credential_value(ref) {
+            out.push(issue("error", "secret.ref", "secret_refs", "secret reference must be \"name\" or \"name:key\", never a literal credential: ${ref}"))
         }
         if seen_secrets.contains(ref) {
             out.push(issue("error", "secret.duplicate", "secret_refs", "duplicate secret reference: ${ref}"))
@@ -1044,22 +1443,29 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
     if m.health.port != 0 && m.health.port != m.port {
         out.push(issue("warning", "health.port_mismatch", "health.port", "health port differs from the app port"))
     }
-    if is_root_user(m.user) {
+    if is_root_user(m.user) || has_root_group(m.user) {
         let sev = if production { "error" } else { "warning" }
-        out.push(issue(sev, "user.root", "user", "container should run as a non-root user"))
+        out.push(issue(sev, "user.root", "user", "container should run as a non-root user and group"))
     }
-    if !m.binary_path.starts_with("/") || m.binary_path.contains("..") {
-        out.push(issue("error", "binary.path", "binary_path", "binary_path must be an absolute path inside the image"))
+    if !is_safe_dest_path(m.binary_path) {
+        out.push(issue("error", "binary.path", "binary_path", "binary_path must be a clean absolute install path outside system directories"))
     }
     if m.entrypoint.is_empty() {
         out.push(issue("error", "entrypoint.empty", "entrypoint", "entrypoint is empty"))
     }
     for k in sorted_keys(m.labels) {
+        let v = m.labels.lookup(k) ?? ""
         if !is_label_key(k) {
             out.push(issue("error", "label.key", "labels.${k}", "invalid label key"))
         }
-        if contains_newline(m.labels.lookup(k) ?? "") {
+        if is_reserved_label_key(k) {
+            out.push(issue("error", "label.reserved", "labels.${k}", "org.opencontainers.* labels come from manifest fields, not custom labels"))
+        }
+        if has_control(v) {
             out.push(issue("error", "label.value", "labels.${k}", "label values must be single-line"))
+        }
+        if (looks_secret(k) && !v.is_empty()) || secret_value_error(v) {
+            out.push(issue("error", "label.secret", "labels.${k}", "label holds a literal secret; labels are published with the image"))
         }
     }
     for d in m.diff_ids {
@@ -1073,8 +1479,49 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
     if m.os != "linux" && m.os != "windows" && m.os != "darwin" {
         out.push(issue("error", "os.unknown", "os", "unknown os: ${m.os}"))
     }
-    if !m.created.is_empty() && !m.created.ends_with("Z") {
-        out.push(issue("warning", "created.format", "created", "created should be an RFC 3339 UTC timestamp ending in Z"))
+    if m.schema_version != 1 {
+        out.push(issue("error", "schema_version.unsupported", "schema_version", "only manifest schema_version 1 is supported: ${m.schema_version}"))
+    }
+    if !is_safe_copy_source(m.binary_source) {
+        out.push(issue("error", "binary.source", "binary_source", "binary_source must be a clean relative build-context path, never an env/secret file: ${m.binary_source}"))
+    }
+    for extra in m.extra_copies {
+        let at = extra.find(":") ?? extra.len()
+        let extra_ok = at > 0 && at + 1 < extra.len()
+            && is_safe_copy_source(extra[0..at])
+            && is_safe_dest_path(extra[at + 1..extra.len()])
+            && !extra.contains(" ")
+        if !extra_ok {
+            out.push(issue("error", "extra_copies.entry", "extra_copies", "extra_copies entries must be \"safe/relative/source:/absolute/dest\": ${extra}"))
+        }
+    }
+    if !m.workdir.is_empty() && !is_abs_clean_path(m.workdir) {
+        out.push(issue("error", "workdir.path", "workdir", "workdir must be an absolute path without .. : ${m.workdir}"))
+    }
+    for arg in m.entrypoint {
+        if arg.is_empty() || has_control(arg) {
+            out.push(issue("error", "entrypoint.arg", "entrypoint", "entrypoint arguments must be non-empty single-line strings"))
+        }
+    }
+    for arg in m.cmd {
+        if arg.is_empty() || has_control(arg) {
+            out.push(issue("error", "cmd.arg", "cmd", "cmd arguments must be non-empty single-line strings"))
+        }
+    }
+    if !is_user_spec(m.user) {
+        out.push(issue("error", "user.format", "user", "user must be name[:group] or uid[:gid]: ${m.user}"))
+    }
+    if !m.version.is_empty() && !is_version_label(m.version) {
+        out.push(issue("error", "version.format", "version", "version must be a label like 1.4.2 (no spaces): ${m.version}"))
+    }
+    if !m.revision.is_empty() && !is_revision_id(m.revision) {
+        out.push(issue("error", "revision.format", "revision", "revision must be 7..64 hex characters (a commit id): ${m.revision}"))
+    }
+    if !m.source.is_empty() && !is_source_uri(m.source) {
+        out.push(issue("error", "source.uri", "source", "source must be an https:// URI: ${m.source}"))
+    }
+    if !m.created.is_empty() && !is_rfc3339_utc(m.created) {
+        out.push(issue("error", "created.format", "created", "created must be UTC RFC 3339 (YYYY-MM-DDTHH:MM:SSZ) naming a real date: ${m.created}"))
     }
     out
 }
@@ -1126,9 +1573,8 @@ fn rollback_plan_inner(m: Manifest, current_image: str, previous_image: str, str
     if m.replicas == 0 || m.replicas > 100 {
         return .Err("replicas out of range: ${m.replicas}")
     }
-    if !m.binary_path.starts_with("/") || m.binary_path.contains(" ")
-        || contains_newline(m.binary_path) {
-        return .Err("binary_path must be an absolute path without spaces: ${m.binary_path}")
+    if !is_abs_clean_path(m.binary_path) {
+        return .Err("binary_path must be a clean absolute path without spaces, $, or .. : ${m.binary_path}")
     }
     if strategy != "canary" && strategy != "blue-green" && strategy != "recreate" {
         return .Err("strategy must be canary, blue-green, or recreate: ${strategy}")
@@ -1144,8 +1590,12 @@ fn rollback_plan_inner(m: Manifest, current_image: str, previous_image: str, str
     // Blue-green must gate GREEN itself, before traffic moves: exec
     // into the green deployment, never curl the production domain
     // (that still serves the old version and gates green falsely).
+    // Shell-quote both the binary and the URL: a health path such
+    // as /healthz?x=1&y=2 (or worse, ;id) must reach the binary as
+    // one argument, never as shell syntax. The curl gate below
+    // already quotes its URL the same way.
     let green_gate = if m.health.command.is_empty() {
-        "kubectl${ns} exec deployment/${m.app}-green -- ${m.binary_path} --healthcheck http://127.0.0.1:${m.port}${health_path}"
+        "kubectl${ns} exec deployment/${m.app}-green -- ${shell_quote(m.binary_path)} --healthcheck ${shell_quote("http://127.0.0.1:${m.port}${health_path}")}"
     } else {
         let quoted = Vec.new<str>()
         for arg in m.health.command { quoted.push(shell_quote(arg)) }
@@ -1273,8 +1723,11 @@ pub fn render_rollback_plan(plan: RollbackPlan) -> str {
 // ---------- manifest JSON ----------
 //
 // Strict, small JSON reader for manifests: duplicate keys, unknown
-// fields, wrong types, negative or fractional numbers for integer
-// fields, and trailing content are all errors, never silent defaults.
+// fields, wrong types, negative/fractional/leading-zero numbers,
+// invalid UTF-8, an unsupported schema_version, an explicitly empty
+// entrypoint, and trailing content are all errors. Fields that are
+// ABSENT take the documented Manifest.new defaults (see README);
+// a field that is present is never silently replaced by a default.
 
 enum Json {
     Null
@@ -1398,7 +1851,11 @@ fn JsonParser.parse_string(mut p: JsonParser) -> str {
             p.pos = p.pos + 1
         }
     }
-    buf.to_str() ?? ""
+    let text = (try buf.to_str()).ok()
+    if text is .None && p.error.is_empty() {
+        p.error = "invalid utf-8 in string"
+    }
+    text ?? ""
 }
 
 fn JsonParser.parse_value(mut p: JsonParser, depth: u64) -> Json {
@@ -1449,6 +1906,11 @@ fn JsonParser.parse_value(mut p: JsonParser, depth: u64) -> Json {
     } else if b == 34 {
         .Text(p.parse_string())
     } else if is_digit(b) {
+        // JSON forbids leading zeros: "0" is fine, "01" is not.
+        if b == 48 && p.pos + 1 < p.src.len() && is_digit(p.src.byte(p.pos + 1)) {
+            p.error = "number has a leading zero"
+            return .Null
+        }
         let value: u64 = 0
         loop {
             if p.pos >= p.src.len() || !is_digit(p.src.byte(p.pos)) { break }
@@ -1579,7 +2041,7 @@ pub fn parse_manifest_json(json: str) -> Result<Manifest, str> {
         _ => return .Err("manifest json root must be an object"),
     }
     let known = Vec.new<str>()
-    for k in ["app", "image", "base_image", "binary_source", "binary_path", "extra_copies", "port", "replicas", "cpu_millicores", "memory_mib", "env", "secret_refs", "domain", "preview_ttl_hours", "health", "user", "workdir", "entrypoint", "cmd", "labels", "diff_ids", "architecture", "os", "created", "revision", "source", "version"] {
+    for k in ["schema_version", "app", "image", "base_image", "binary_source", "binary_path", "extra_copies", "port", "replicas", "cpu_millicores", "memory_mib", "env", "secret_refs", "domain", "preview_ttl_hours", "health", "user", "workdir", "entrypoint", "cmd", "labels", "diff_ids", "architecture", "os", "created", "revision", "source", "version"] {
         known.push(k.clone())
     }
     for pair in fields {
@@ -1592,6 +2054,10 @@ pub fn parse_manifest_json(json: str) -> Result<Manifest, str> {
     if app.is_empty() { return .Err("manifest field is required: app") }
     if image.is_empty() { return .Err("manifest field is required: image") }
     let m = Manifest.new(app, image)
+    m.schema_version = unwrap_num(field_num(fields, "schema_version", 1), mut error)
+    if m.schema_version != 1 {
+        return .Err("unsupported manifest schema_version: ${m.schema_version} (only 1)")
+    }
     m.base_image = unwrap_text(field_text(fields, "base_image", m.base_image), mut error)
     m.binary_source = unwrap_text(field_text(fields, "binary_source", m.binary_source), mut error)
     m.binary_path = unwrap_text(field_text(fields, "binary_path", m.binary_path), mut error)
@@ -1606,8 +2072,13 @@ pub fn parse_manifest_json(json: str) -> Result<Manifest, str> {
     m.preview_ttl_hours = unwrap_num(field_num(fields, "preview_ttl_hours", m.preview_ttl_hours), mut error)
     m.user = unwrap_text(field_text(fields, "user", m.user), mut error)
     m.workdir = unwrap_text(field_text(fields, "workdir", m.workdir), mut error)
-    let entry = unwrap_array(field_text_array(fields, "entrypoint"), mut error)
-    if !entry.is_empty() { m.entrypoint = entry }
+    if json_field(fields, "entrypoint") is .Some(_) {
+        let entry = unwrap_array(field_text_array(fields, "entrypoint"), mut error)
+        if entry.is_empty() && error.is_empty() {
+            return .Err("entrypoint must not be an empty array")
+        }
+        m.entrypoint = entry
+    }
     m.cmd = unwrap_array(field_text_array(fields, "cmd"), mut error)
     m.labels = unwrap_map(field_text_map(fields, "labels"), mut error)
     m.diff_ids = unwrap_array(field_text_array(fields, "diff_ids"), mut error)
@@ -1636,6 +2107,10 @@ pub fn parse_manifest_json(json: str) -> Result<Manifest, str> {
                 m.health.start_period_s = unwrap_num(field_num(hf, "start_period_s", m.health.start_period_s), mut error)
                 m.health.retries = unwrap_num(field_num(hf, "retries", m.health.retries), mut error)
                 let command = unwrap_array(field_text_array(hf, "command"), mut error)
+                if json_field(hf, "command") is .Some(_) && command.is_empty()
+                    && json_field(hf, "path") is .None && error.is_empty() {
+                    return .Err("health.command must not be an empty array without health.path")
+                }
                 if !command.is_empty() {
                     m.health.command = command
                     if json_field(hf, "path") is .None { m.health.path = "" }
@@ -1659,6 +2134,7 @@ fn map_json(m: Map<str, str>) -> str {
 pub fn manifest_to_json(m: Manifest) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\n")
+    out.push_str("  \"schema_version\": ${m.schema_version},\n")
     out.push_str("  \"app\": ${json_str(m.app)},\n")
     out.push_str("  \"image\": ${json_str(m.image)},\n")
     out.push_str("  \"base_image\": ${json_str(m.base_image)},\n")
