@@ -92,17 +92,17 @@ Dockerfile, OCI config, and a canary rollback plan.
 
 | Field | Example |
 |---|---|
-| `env_name` / `namespace_name` | `preview-shop-api-pr-42-feat-user-profile-<hash8>` |
-| `hostname` | `preview-shop-api-pr-42-feat-user-profile-<hash8>.preview.example.com` |
+| `env_name` / `namespace_name` | `preview-shop-api-pr-42-feat-user-profile-<hash16>` |
+| `hostname` | `preview-shop-api-pr-42-feat-user-profile-<hash16>.preview.example.com` |
 | `url` | `https://…preview.example.com` |
-| `image_tag` | `preview-shop-api-pr-42-feat-user-profile-<hash8>` |
+| `image_tag` | `preview-shop-api-pr-42-feat-user-profile-<hash16>` |
 
 - Branch names are slugified (lowercase, dashes, no leading/trailing
   dash). A pull-request number, when given, is embedded as `pr-<n>`.
 - `env_name` is capped at the 63-byte DNS label limit. When a name
   must be cut, the tail is replaced with a hash of the full name, so
   two long branches sharing a prefix still get different
-  environments. The hash is FNV-1a — deterministic name
+  environments. The hash is FNV-1a 64-bit (16 hex digits) — deterministic name
   disambiguation, not a security digest.
 - `env_name`, `hostname`, and `image_tag` always carry a hash of the
   **original** app/branch/pr identity, so branches that slugify alike
@@ -151,8 +151,10 @@ labels, `rootfs.diff_ids`, and history. Two honest caveats:
 
 `oci_labels(manifest)` / `oci_annotations(manifest)` return the same
 label map for image config and manifest annotations respectively:
-title always, plus version, revision, source, and created when set,
-merged over any custom `labels`.
+title (when `app` is a DNS label), plus version, revision, source,
+and created when set and well-formed, merged over any custom
+`labels` that pass the same secret/control filter the generators
+enforce — a direct caller cannot leak a secret label through them.
 
 ## Healthchecks
 
@@ -207,7 +209,9 @@ liveness restarts the container.
   production), absolute `binary_path`, non-empty entrypoint, label
   keys, `diff_ids` digests, known architecture/OS.
 
-Manifests round-trip through JSON: `manifest_to_json(m)` and
+Manifests round-trip through JSON: `manifest_to_json(m)` (a
+`Result`: it refuses to serialize credential-shaped literals in
+env/labels/entrypoint/cmd instead of emitting them raw) and
 `parse_manifest_json(text)`. The parser is strict — duplicate keys,
 unknown fields, wrong types, fractional, negative, or leading-zero
 numbers for integer fields, invalid UTF-8, an explicitly empty
@@ -225,7 +229,10 @@ means 1). See [examples/manifest.json](examples/manifest.json).
 `rollback_plan(manifest, current_image, previous_image, strategy)`
 with strategy `canary`, `blue-green`, or `recreate` returns ordered
 `RollbackStep`s (title, command, verify note, timeout);
-`render_rollback_plan(plan)` renders Markdown.
+`render_rollback_plan(plan)` renders Markdown with every plan field
+HTML/Markdown-escaped and a code fence longer than any backtick run
+in a step command, so a hand-built plan cannot inject raw HTML or
+break out of its fence.
 
 - The previous image **must be digest-pinned**: rolling back to a
   mutable tag can land on bits that never ran before. Identical

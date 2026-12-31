@@ -83,7 +83,7 @@ run by the local gate work:
   against a pinned SHA-256 (`BLOOD_INSTALLER_SHA256`, fetched
   2026-12-31) before it runs, runner `ubuntu-24.04`, `clang-18`.
   The gate fails on a mutable action tag, a missing installer
-  checksum, `curl | sh`, or `ubuntu-latest`. Updating a pin is a
+  checksum, curl-pipe-to-shell, or `ubuntu-latest`. Updating a pin is a
   deliberate, reviewed change; apt package revisions within
   `clang-18` still float with the Ubuntu archive.
 - No GitHub Release job exists yet; creating one is part of the

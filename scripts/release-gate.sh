@@ -91,7 +91,7 @@ for f in workspace.blood .github/workflows/ci.yml README.md CHANGELOG.md; do
 done
 
 # --- CI supply-chain pins: action by full SHA, installer by
-# checksum, runner image pinned; a mutable tag or curl|sh fails.
+# checksum, runner image pinned; a mutable tag or curl-pipe-to-shell fails.
 grep -Fq "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" .github/workflows/ci.yml \
     || fail "ci.yml does not pin actions/checkout by full SHA"
 if grep -Eq 'uses:[[:space:]]*[^[:space:]]+@v[0-9]' .github/workflows/ci.yml; then
