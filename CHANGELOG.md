@@ -45,6 +45,23 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   with `find . -type l`, and `.dockerignore` gained nested
   `**/` secret patterns.
 
+- Differential r3 hardening, fail-closed (breaking for inputs
+  that previously slipped through): env/label values refuse
+  unicode line/paragraph separators and NEL (U+2028/U+2029/
+  U+0085) in addition to ASCII controls, and the generators now
+  gate the derived OCI label fields (`app` DNS label, `version`,
+  `revision`, `source`, `created`) with the same formats
+  `validate_manifest` reports, so a quote/newline/separator in
+  the title or version cannot reach a `LABEL` line; `source`
+  refuses query/fragment raw or percent-encoded (`%23`/`%3f`).
+  `scripts/release-gate.sh` takes one strict semver tag only
+  (duplicate tag/flag and newline/ESC-bearing arguments are
+  usage errors with sanitized echo), validates the package
+  version format, uses `mktemp` instead of predictable temp
+  paths, and refuses symlinks, whitespace/leading-dash
+  filenames, duplicate `SHA256SUMS` entries, and a symlinked
+  `SHA256SUMS`.
+
 ### Added
 
 - Library shape for registry listing (bloodbank): the root manifest has

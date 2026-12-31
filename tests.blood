@@ -1098,10 +1098,17 @@ test "negative r3: dockerfile label/env unicode newline and quote injection" {
     // Quote/backslash/dollar in a value stay legal but escaped:
     // the rendered ENV line cannot break out of its quotes.
     let q = sample()
-    q.env.insert("MODE", "a\" RUN evil \\ ${HOME}")
+    let dollar_home = "$"; dollar_home.push("{HOME}")
+    q.env.insert("MODE", "a\" RUN evil \\ ${dollar_home}")
     let df = ok_text(dockerfile(q))
-    assert df.contains("ENV MODE=\"a\\\" RUN evil \\\\ \\${HOME}\"")
+    let expected_env = "ENV MODE=\"a\\\" RUN evil \\\\ \\"
+    expected_env.push(dollar_home)
+    expected_env.push("\"")
+    assert df.contains(expected_env)
     assert !df.contains("\nRUN evil")
+    let zw = sample()
+    zw.env.insert("MODE", "a${r2_utf8([226, 128, 139])}b")
+    assert dockerfile(zw) is .Err(_)
     let ok = sample()
     ok.env.insert("CITY", "caf${r2_utf8([195, 169])}")
     assert dockerfile(ok) is .Ok(_)

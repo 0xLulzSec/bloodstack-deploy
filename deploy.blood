@@ -714,7 +714,9 @@ fn docker_quote(s: str) -> str {
 }
 
 // Unicode line/paragraph separators and NEL are newlines to
-// downstream log, YAML, and Markdown consumers even though the
+// downstream log, YAML, and Markdown consumers, and ZWSP/BOM/
+// bidi controls spoof the displayed value; all are refused in
+// env/label values even though the
 // Dockerfile parser only splits on LF: a label value carrying
 // U+2028 + "RUN ..." renders as a second instruction everywhere
 // the generated file is displayed or re-parsed.
@@ -727,7 +729,17 @@ fn has_unicode_line_sep(s: str) -> bool {
             return true
         }
         if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128
-            && (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            && (s.byte(i + 2) == 139 || s.byte(i + 2) == 168
+                || s.byte(i + 2) == 169
+                || (s.byte(i + 2) >= 170 && s.byte(i + 2) <= 174)) {
+            return true
+        }
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 129
+            && s.byte(i + 2) >= 166 && s.byte(i + 2) <= 169 {
+            return true
+        }
+        if b == 239 && i + 2 < s.len() && s.byte(i + 1) == 187
+            && s.byte(i + 2) == 191 {
             return true
         }
         i = i + 1
