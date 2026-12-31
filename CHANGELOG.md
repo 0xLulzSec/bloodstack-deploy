@@ -28,6 +28,22 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   `oci_labels` so they cannot spoof version/title; mutable tags
   are refused in any case (`Latest`, `LATEST`); rollback
   blue-green gates shell-quote the binary and health URL.
+- Differential r2 hardening, fail-closed (breaking for inputs
+  that previously slipped through): copy sources, destinations,
+  `workdir`, and `binary_path` are ASCII only, so homoglyph
+  `.env`/`secret`/`id_rsa`/`/etc` paths are refused; the
+  credential scan normalizes before judging (percent/unicode/
+  entity decoding, zero-width stripping, homoglyph folding,
+  separator-split prefixes, base64/hex unwrapping, sensitive
+  query/assignment pairs, `Authorization: Basic`) and now also
+  covers entrypoint/cmd arguments (including `--password value`
+  pairs), the healthcheck command and path, and the `source`
+  query string; the scan is byte-based and no longer traps on
+  non-ASCII values. Symlink `COPY` sources cannot be detected
+  without filesystem access (`caps: []`): the generated
+  Dockerfile and `.dockerignore` warn to verify the context
+  with `find . -type l`, and `.dockerignore` gained nested
+  `**/` secret patterns.
 
 ### Added
 

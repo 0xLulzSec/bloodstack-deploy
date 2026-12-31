@@ -866,3 +866,243 @@ test "negative: entrypoint cmd and user flag group zero" {
     ok.user = "app:app"
     assert dockerfile(ok) is .Ok(_)
 }
+
+// ---------- negative tests: differential r2 ----------
+
+fn r2_utf8(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in bs { buf.push_byte(b) }
+    buf.to_str() ?? ""
+}
+
+fn r2_tok() -> str {
+    let t = ""
+    t.push("gh")
+    t.push("p_")
+    let i: u64 = 0
+    loop {
+        if i >= 36 { break }
+        t.push("A")
+        i = i + 1
+    }
+    t
+}
+
+fn r2_encoded_forms() -> Vec<str> {
+    let pct = "%67%68%70%5f"
+    let hexs = "6768705f"
+    let i: u64 = 0
+    loop {
+        if i >= 36 { break }
+        pct.push("%41")
+        hexs.push("41")
+        i = i + 1
+    }
+    let b64 = ""
+    b64.push("Z2hw")
+    b64.push("X0FB")
+    i = 0
+    loop {
+        if i >= 11 { break }
+        b64.push("QUFB")
+        i = i + 1
+    }
+    b64.push("QQ==")
+    let basic = ""
+    basic.push("dXNlcjpo")
+    basic.push("dW50ZXIycGFzcw==")
+    let zw = r2_utf8([226, 128, 139])
+    let cyr_p = r2_utf8([209, 128])
+    [
+        pct, hexs, b64,
+        "gh p_${"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}",
+        "g${zw}h${zw}p_${"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}",
+        "gh${cyr_p}_${"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}",
+        "https://example.com/x?token=abc123xyz",
+        "https://example.com/x?api%5fkey=abc123xyz",
+        "https://example.com/x#access_token=abc123xyz",
+        "Authorization: Basic ${basic}",
+        "Basic ${basic}",
+        "password=hunter2xyz",
+        "x=1&access_token=abc123xyz",
+    ]
+}
+
+test "negative: copy source and path homoglyphs refused" {
+    let cyr_e = r2_utf8([208, 181])
+    let cyr_a = r2_utf8([208, 176])
+    let zw = r2_utf8([226, 128, 139])
+    let bom = r2_utf8([239, 187, 191])
+    for src in [".${cyr_e}nv", "s${cyr_e}cret.txt", "id_rs${cyr_a}",
+        "cert.p${cyr_e}m", "assets/caf${cyr_e}.txt", ".env${zw}",
+        "${bom}app", "credentials${zw}.json"] {
+        let m = sample()
+        m.binary_source = src.clone()
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("binary.source")
+        let m2 = sample()
+        m2.extra_copies.push("${src}:/app/x")
+        assert dockerfile(m2) is .Err(_)
+    }
+    let dest = sample()
+    dest.extra_copies.push("assets:/${cyr_e}tc/passwd")
+    assert dockerfile(dest) is .Err(_)
+    assert codes(validate_manifest(dest, true)).contains("extra_copies.entry")
+    let work = sample()
+    work.workdir = "/${cyr_a}pp"
+    assert dockerfile(work) is .Err(_)
+    assert oci_config_json(work) is .Err(_)
+    let bin = sample()
+    bin.binary_path = "/usr/local/bin/${cyr_a}pp"
+    assert dockerfile(bin) is .Err(_)
+    assert codes(validate_manifest(bin, true)).contains("binary.path")
+    // Plain ASCII paths keep working.
+    let ok = sample()
+    ok.extra_copies.push("assets/cafe.txt:/app/cafe.txt")
+    assert dockerfile(ok) is .Ok(_)
+    assert validate_manifest(ok, true).is_empty()
+}
+
+test "negative: credential encodings refused in env labels and source" {
+    for v in r2_encoded_forms() {
+        let m = sample()
+        m.env.insert("HINT", v.clone())
+        assert dockerfile(m) is .Err(_)
+        assert oci_config_json(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("env.secret_literal")
+        let l = sample()
+        l.labels.insert("note", v.clone())
+        assert dockerfile(l) is .Err(_)
+        assert codes(validate_manifest(l, true)).contains("label.secret")
+    }
+    let s = sample()
+    s.source = "https://github.com/example/app?token=abc123xyz"
+    assert codes(validate_manifest(s, true)).contains("source.uri")
+    let s2 = sample()
+    s2.source = "https://github.com/example/app?%74oken=abc123xyz"
+    assert codes(validate_manifest(s2, true)).contains("source.uri")
+    // Innocent lookalikes: docs URL, a plain base64 greeting, a
+    // hex digest, non-ASCII text (which used to trap the scan),
+    // and an auth mode word.
+    let ok = sample()
+    ok.env.insert("DOCS_URL", "https://example.com/docs?page=2")
+    ok.env.insert("GREETING_B64", "aGVsbG8gd29ybGQ=")
+    ok.env.insert("CHECKSUM", sha256_hex_for_test())
+    ok.env.insert("CITY", "caf${r2_utf8([195, 169])} ${r2_utf8([226, 128, 148])} open")
+    ok.env.insert("MODE", "auth: enabled")
+    assert dockerfile(ok) is .Ok(_)
+    assert validate_manifest(ok, true).is_empty()
+}
+
+fn sha256_hex_for_test() -> str {
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "negative: entrypoint cmd and health credential args refused" {
+    let tok = r2_tok()
+    let e = sample()
+    e.entrypoint.push("--token=${tok}")
+    assert dockerfile(e) is .Err(_)
+    assert oci_config_json(e) is .Err(_)
+    assert codes(validate_manifest(e, true)).contains("entrypoint.secret")
+    let e2 = sample()
+    e2.cmd = ["--password", "hunter2xyz"]
+    assert dockerfile(e2) is .Err(_)
+    assert codes(validate_manifest(e2, true)).contains("cmd.secret")
+    let e3 = sample()
+    e3.entrypoint.push("Authorization: Basic ${r2_basic()}")
+    assert dockerfile(e3) is .Err(_)
+    let e4 = sample()
+    e4.cmd = ["--api-key", "abc123xyz"]
+    assert oci_config_json(e4) is .Err(_)
+    for v in r2_encoded_forms() {
+        let m = sample()
+        m.cmd = [v.clone()]
+        assert dockerfile(m) is .Err(_)
+    }
+    let h = sample()
+    h.health = Healthcheck.exec(["/bin/check", "--token=${tok}"])
+    assert dockerfile(h) is .Err(_)
+    assert codes(validate_manifest(h, true)).contains("health.secret")
+    let h2 = sample()
+    h2.health = Healthcheck.http("/healthz?token=abc123xyz", 0)
+    assert dockerfile(h2) is .Err(_)
+    assert codes(validate_manifest(h2, true)).contains("health.secret")
+    // Innocent flags keep working.
+    let ok = sample()
+    ok.cmd = ["serve", "--port", "8080", "--auth", "enabled"]
+    assert dockerfile(ok) is .Ok(_)
+    assert validate_manifest(ok, true).is_empty()
+}
+
+fn r2_basic() -> str {
+    let basic = ""
+    basic.push("dXNlcjpo")
+    basic.push("dW50ZXIycGFzcw==")
+    basic
+}
+
+test "negative: dockerignore symlink mitigation and nested patterns" {
+    // caps: [] cannot lstat the build context, so symlink copy
+    // sources are mitigated by generated warnings and nested
+    // secret patterns, and documented as a caller check.
+    let text = dockerignore()
+    assert text.contains("symlink")
+    assert text.contains("find . -type l")
+    assert text.contains("**/.env")
+    assert text.contains("**/*.pem")
+    assert text.contains("**/id_rsa*")
+    assert text.contains("**/credentials")
+    let df = ok_text(dockerfile(sample()))
+    assert df.contains("never symlinks")
+    assert df.contains("find . -type l")
+}
+
+test "negative r3: dockerfile label/env unicode newline and quote injection" {
+    let ls = r2_utf8([226, 128, 168])
+    let ps = r2_utf8([226, 128, 169])
+    let nel = r2_utf8([194, 133])
+    for sep in [ls.clone(), ps.clone(), nel.clone()] {
+        let m = sample()
+        m.env.insert("MODE", "a${sep}RUN evil")
+        assert dockerfile(m) is .Err(_)
+        assert oci_config_json(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("env.newline")
+        let m2 = sample()
+        m2.labels.insert("example.com/note", "a${sep}RUN evil")
+        assert dockerfile(m2) is .Err(_)
+        assert codes(validate_manifest(m2, true)).contains("label.value")
+    }
+    // Derived labels: app/version/source/created reach LABEL
+    // lines through oci_labels, so the generator gates them too.
+    let a = sample()
+    a.app = "shop${ls}RUN evil"
+    assert dockerfile(a) is .Err(_)
+    assert oci_config_json(a) is .Err(_)
+    let a2 = sample()
+    a2.app = "shop\u{b}RUN evil"
+    assert dockerfile(a2) is .Err(_)
+    let v = sample()
+    v.version = "1.0\" \nRUN evil"
+    assert dockerfile(v) is .Err(_)
+    let src = sample()
+    src.source = "https://user:passfrag@example.com/repo"
+    assert dockerfile(src) is .Err(_)
+    let src2 = sample()
+    src2.source = "https://example.com/repo#tokenfrag"
+    assert dockerfile(src2) is .Err(_)
+    assert codes(validate_manifest(src2, true)).contains("source.uri")
+    let src3 = sample()
+    src3.source = "https://example.com/repo%23tokenfrag"
+    assert dockerfile(src3) is .Err(_)
+    // Quote/backslash/dollar in a value stay legal but escaped:
+    // the rendered ENV line cannot break out of its quotes.
+    let q = sample()
+    q.env.insert("MODE", "a\" RUN evil \\ ${HOME}")
+    let df = ok_text(dockerfile(q))
+    assert df.contains("ENV MODE=\"a\\\" RUN evil \\\\ \\${HOME}\"")
+    assert !df.contains("\nRUN evil")
+    let ok = sample()
+    ok.env.insert("CITY", "caf${r2_utf8([195, 169])}")
+    assert dockerfile(ok) is .Ok(_)
+}

@@ -53,6 +53,16 @@ run by the local gate work:
 
 ## Honest remaining limits
 
+- Symlink `COPY` sources are not detectable here: the library
+  declares `caps: []` and cannot `lstat` the build context, and
+  `.dockerignore` patterns match names, not file types. The
+  generated Dockerfile/`.dockerignore` warn the caller to verify
+  with `find . -type l` and keep secrets out of the context
+  entirely; that check is the caller's, not this package's.
+- The credential scan is a normalization-aware heuristic
+  (decoding, unwrapping, query/assignment and Basic-auth
+  detection), not a proof that a value carries no secret.
+
 - Rollback plans are generated text for `kubectl`; this package
   does not execute them, and config/secret/DB-migration rollback is
   out of scope for the plan. `rollback_plan` keeps the caller's

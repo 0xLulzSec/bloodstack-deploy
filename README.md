@@ -16,13 +16,11 @@ This package is a library (no `entry`, `caps: []`); the demo program
 lives in `examples/`. It is **not tagged or published yet** — the
 local release gate is prepared (see [RELEASE-GATE.md](RELEASE-GATE.md))
 and the publish path after final approval is git tag → bloodbank →
-blood.supply. Once the `v0.1.0` tag exists, install with:
+blood.supply. No release tag exists yet for this package (local
+development version 0.1.0), so there is no pinned
+`blood pkg add github:…@vX.Y.Z` install to copy today.
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-deploy@v0.1.0 --name bloodstack_deploy
-```
-
-Or vendor the package inside your checkout as a workspace member and
+Vendor the package inside your checkout as a workspace member and
 add it as a path dependency in `package.blood` (path dependencies
 outside the checkout are refused by the toolchain):
 
@@ -113,7 +111,16 @@ Dockerfile, OCI config, and a canary rollback plan.
 
 It deliberately does not invent a build stage: the binary is expected
 prebuilt in the build context. `dockerignore()` returns a starter
-`.dockerignore` that keeps `.env*`, `.git`, logs, and WAL files out.
+.dockerignore` that keeps `.env*`, `.git`, logs, and WAL files out
+(including nested `**/.env*`, `**/*.pem`, `**/id_rsa*` forms).
+**Symlinks:** this package cannot `lstat` your build context
+(`caps: []`), and `.dockerignore` patterns match names, not file
+types, so a `COPY` source — or a file inside a copied directory —
+that is a symlink can drag its target into the image even when
+the named path looks safe. The generated Dockerfile and
+`.dockerignore` both carry this warning; before building, verify
+the context with `find . -type l` and keep secret files out of
+the context entirely, not merely ignored.
 
 `oci_config_json(manifest)` renders the OCI image-spec config blob:
 architecture, OS, created timestamp, user, exposed ports, env,
@@ -251,16 +258,29 @@ generators and `validate_manifest`:
   `.`/`./` whole-context copies, and no secret files in any case
   (`.ENV`, `id_rsa`, `*.key`, `credentials`, names containing
   `secret`/`password`). Copy a named directory (`assets`) rather
-  than `.` or `assets/*`.
+  than `.` or `assets/*`. Copy sources, destinations, `workdir`,
+  and `binary_path` are **ASCII only** (breaking): a Cyrillic or
+  fullwidth homoglyph `.env`, `secret`, `id_rsa`, or `/etc`
+  renders like the refused name while comparing unequal to it,
+  so non-ASCII paths are refused rather than normalized.
 - The user must be `name[:group]` or `uid[:gid]` with a non-root
   user **and** group (`10001:0` and flag-like users are refused);
   entrypoint/cmd arguments must be non-empty and single-line.
 - Secret literals are refused by name (`SIGNING_KEY`,
   `MY_PASSWD`, `REDIS_URL`, `BASIC_AUTH`, ...), by
-  credential-shaped value (AWS access keys, known token
-  prefixes, URL userinfo such as `redis://:pass@host`) in env
-  values and labels, and as literal `secret_refs` values. Use
-  `secret_refs` for everything secret; labels are published.
+  credential-shaped value in env values, labels, `source`,
+  entrypoint/cmd arguments, and healthcheck command/path, and as
+  literal `secret_refs` values. The value scan is
+  normalization-aware (breaking for values that previously
+  slipped through): percent-encoding, `\uXXXX`/`\xXX`/HTML
+  entity escapes, zero-width splicing, homoglyph/fullwidth
+  letters, separator-split prefixes, base64/hex wrapping,
+  sensitive query or assignment pairs (`?token=...`,
+  `password=...`, `--password hunter2`), URL userinfo, and
+  `Authorization: Basic ...` are decoded and rescanned. Use
+  `secret_refs` for everything secret; labels and arguments are
+  published with the image. This is a heuristic, not a proof
+  that a value is safe.
 - Custom `org.opencontainers.*` labels are refused (and dropped
   by `oci_labels`): version/revision/source/created/title come
   only from the manifest fields.
@@ -274,7 +294,7 @@ blood test --release
 scripts/release-gate.sh --with-tests
 ```
 
-53 tests cover naming and truncation collisions, image-reference
+57 tests cover naming and truncation collisions, image-reference
 parsing, healthcheck validation and all three renderers, Dockerfile
 escaping/injection refusal, OCI config, production vs preview
 validation rules, secret handling, all rollback strategies and their

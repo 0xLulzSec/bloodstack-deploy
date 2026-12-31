@@ -602,6 +602,12 @@ pub fn validate_healthcheck(h: Healthcheck) -> Vec<Issue> {
             out.push(issue("error", "health.command", "health.command", "health command arguments must be non-empty single-line strings"))
         }
     }
+    if args_secret_error(h.command) {
+        out.push(issue("error", "health.secret", "health.command", "health command holds a credential-shaped literal; use secret_refs instead"))
+    }
+    if !h.path.is_empty() && secret_value_error(h.path) {
+        out.push(issue("error", "health.secret", "health.path", "health path holds a credential-shaped literal; use secret_refs instead"))
+    }
     out
 }
 
@@ -707,9 +713,31 @@ fn docker_quote(s: str) -> str {
     "\"${buf.to_str() ?? ""}\""
 }
 
+// Unicode line/paragraph separators and NEL are newlines to
+// downstream log, YAML, and Markdown consumers even though the
+// Dockerfile parser only splits on LF: a label value carrying
+// U+2028 + "RUN ..." renders as a second instruction everywhere
+// the generated file is displayed or re-parsed.
+fn has_unicode_line_sep(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 194 && i + 1 < s.len() && s.byte(i + 1) == 133 {
+            return true
+        }
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128
+            && (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
 fn check_docker_value(field: str, value: str) -> Result<(), str> {
-    if contains_newline(value) {
-        return .Err("${field} must not contain newlines")
+    if has_control(value) || has_unicode_line_sep(value) {
+        return .Err("${field} must be single-line (no control or unicode line separators)")
     }
     .Ok(())
 }
@@ -736,11 +764,284 @@ fn is_reserved_label_key(key: str) -> bool {
     ascii_lower(key).starts_with("org.opencontainers.")
 }
 
-// A credential-shaped literal, wherever it is smuggled: an AWS
-// access key id (AKIA/ASIA + 16), a known token prefix, a private
-// key header, a Bearer token, or a JWT. Names do not matter; a
-// label or secret_ref carrying one of these is a leaked secret.
-fn looks_like_credential_value(v: str) -> bool {
+// Credential-shaped literal detection, normalization-aware. The raw
+// value is only the first form an attacker tries: percent-encoding,
+// \uXXXX / \xXX / HTML-entity escapes, zero-width and other format
+// characters spliced into a token prefix, fullwidth and Cyrillic /
+// Greek homoglyph letters, separators split through a prefix
+// ("gh p_..."), base64 or hex wrapping, sensitive query/assignment
+// pairs ("?token=...", "password=..."), URL userinfo, and
+// Authorization: Basic credentials are all decoded / normalized and
+// rescanned before a value is allowed into a published document.
+// All scanning is byte-based: slicing a multibyte string at a byte
+// offset inside a character used to trap the whole generator.
+
+fn cred_hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+fn cred_push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+// Bytes to text for scanning: valid UTF-8 passes, anything else
+// (decoded binary, broken escapes) becomes a space separator.
+fn cred_sanitize(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        let b = bs[i]
+        if b < 128 {
+            if b < 32 && b != 9 { buf.push_byte(32) } else { buf.push_byte(b) }
+            i = i + 1
+            continue
+        }
+        let need: u64 = if b >= 240 { 4 } else if b >= 224 { 3 }
+            else if b >= 192 { 2 } else { 0 }
+        let ok = need > 0 && i + need <= bs.len()
+        let j: u64 = 1
+        loop {
+            if !ok || j >= need { break }
+            let cb = bs[i + j]
+            if cb < 128 || cb > 191 { ok = false }
+            j = j + 1
+        }
+        if ok {
+            let k: u64 = 0
+            loop {
+                if k >= need { break }
+                buf.push_byte(bs[i + k])
+                k = k + 1
+            }
+            i = i + need
+        } else {
+            buf.push_byte(32)
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+// One decoding pass: %XX percent escapes, \uXXXX and \xXX string
+// escapes, and &#123; / &#x7b; HTML entities.
+fn cred_decode_escapes(s: str) -> str {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let decoded = false
+        if b == 37 && i + 2 < s.len() {
+            let hi = cred_hex_value(s.byte(i + 1))
+            let lo = cred_hex_value(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo).to_u8())
+                i = i + 3
+                decoded = true
+            }
+        }
+        if !decoded && b == 92 && i + 1 < s.len() && s.byte(i + 1) == 117
+            && i + 5 < s.len() {
+            let cp: i64 = 0
+            let ok = true
+            let j: u64 = 0
+            loop {
+                if j >= 4 { break }
+                let d = cred_hex_value(s.byte(i + 2 + j))
+                if d < 0 { ok = false } else { cp = cp * 16 + d }
+                j = j + 1
+            }
+            if ok {
+                let tmp = std.bytes.Bytes.new()
+                cred_push_utf8(mut tmp, cp.to_u64())
+                for byte in std.bytes.Bytes.into_vec(tmp) { out.push(byte) }
+                i = i + 6
+                decoded = true
+            }
+        }
+        if !decoded && b == 92 && i + 1 < s.len() && s.byte(i + 1) == 120
+            && i + 3 < s.len() {
+            let hi = cred_hex_value(s.byte(i + 2))
+            let lo = cred_hex_value(s.byte(i + 3))
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo).to_u8())
+                i = i + 4
+                decoded = true
+            }
+        }
+        if !decoded && b == 38 && i + 2 < s.len() && s.byte(i + 1) == 35 {
+            let j = i + 2
+            let hex_mode = j < s.len()
+                && (s.byte(j) == 120 || s.byte(j) == 88)
+            if hex_mode { j = j + 1 }
+            let cp: u64 = 0
+            let digits: u64 = 0
+            loop {
+                if j >= s.len() || digits > 8 { break }
+                let d = if hex_mode {
+                    cred_hex_value(s.byte(j))
+                } else if is_digit(s.byte(j)) {
+                    (s.byte(j) - 48).to_i64()
+                } else { -1 }
+                if d < 0 { break }
+                cp = cp * (if hex_mode { 16 } else { 10 }) + d.to_u64()
+                digits = digits + 1
+                j = j + 1
+            }
+            if digits > 0 && j < s.len() && s.byte(j) == 59
+                && cp > 0 && cp < 1114112 {
+                let tmp = std.bytes.Bytes.new()
+                cred_push_utf8(mut tmp, cp)
+                for byte in std.bytes.Bytes.into_vec(tmp) { out.push(byte) }
+                i = j + 1
+                decoded = true
+            }
+        }
+        if !decoded {
+            out.push(b)
+            i = i + 1
+        }
+    }
+    cred_sanitize(out)
+}
+
+fn cred_is_format_cp(cp: u64) -> bool {
+    cp == 173 || cp == 847 || cp == 1564 || cp == 1807
+        || (cp >= 8203 && cp <= 8207) || (cp >= 8234 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8292) || cp == 65279
+        || (cp >= 65024 && cp <= 65039) || cp == 4447 || cp == 4448
+        || cp == 6068 || cp == 6069 || cp == 12644 || cp == 65440
+        || (cp >= 917536 && cp <= 917631)
+}
+
+fn cred_is_space_cp(cp: u64) -> bool {
+    cp == 160 || cp == 5760 || (cp >= 8192 && cp <= 8202)
+        || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+// Cyrillic / Greek letters that render as Latin ones, mapped back
+// so a homoglyph token prefix scans as the prefix it imitates.
+fn cred_confusable(cp: u64) -> u64 {
+    if cp == 1072 || cp == 945 { return 97 }
+    if cp == 1077 || cp == 949 { return 101 }
+    if cp == 1086 || cp == 959 { return 111 }
+    if cp == 1088 || cp == 961 { return 112 }
+    if cp == 1089 { return 99 }
+    if cp == 1093 || cp == 967 { return 120 }
+    if cp == 1091 { return 121 }
+    if cp == 1110 || cp == 953 { return 105 }
+    if cp == 1112 { return 106 }
+    if cp == 1109 { return 115 }
+    if cp == 1211 { return 104 }
+    if cp == 1074 { return 98 }
+    if cp == 1082 || cp == 954 { return 107 }
+    if cp == 1084 { return 109 }
+    if cp == 1085 || cp == 957 { return 118 }
+    if cp == 1090 || cp == 964 { return 116 }
+    if cp == 1040 || cp == 913 { return 65 }
+    if cp == 1042 || cp == 914 { return 66 }
+    if cp == 1045 || cp == 917 { return 69 }
+    if cp == 1050 || cp == 922 { return 75 }
+    if cp == 1052 || cp == 924 { return 77 }
+    if cp == 1053 || cp == 925 { return 78 }
+    if cp == 1054 || cp == 927 { return 79 }
+    if cp == 1056 || cp == 929 { return 80 }
+    if cp == 1057 { return 67 }
+    if cp == 1058 || cp == 932 { return 84 }
+    if cp == 1061 || cp == 935 { return 88 }
+    if cp == 1030 || cp == 921 { return 73 }
+    if cp == 1032 { return 74 }
+    if cp == 1029 { return 83 }
+    if cp == 1210 || cp == 919 { return 72 }
+    if cp == 918 { return 90 }
+    0
+}
+
+// Drop format/invisible characters, fold exotic spaces to plain
+// spaces, fullwidth ASCII to ASCII, and homoglyphs to Latin.
+fn cred_strip_format(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 128 {
+            buf.push_byte(b)
+            i = i + 1
+            continue
+        }
+        let need: u64 = if b >= 240 { 4 } else if b >= 224 { 3 }
+            else if b >= 192 { 2 } else { 1 }
+        if i + need > s.len() {
+            buf.push_byte(32)
+            break
+        }
+        let cp: u64 = if need == 2 {
+            (b - 192).to_u64() * 64 + (s.byte(i + 1) - 128).to_u64()
+        } else if need == 3 {
+            (b - 224).to_u64() * 4096
+                + (s.byte(i + 1) - 128).to_u64() * 64
+                + (s.byte(i + 2) - 128).to_u64()
+        } else if need == 4 {
+            (b - 240).to_u64() * 262144
+                + (s.byte(i + 1) - 128).to_u64() * 4096
+                + (s.byte(i + 2) - 128).to_u64() * 64
+                + (s.byte(i + 3) - 128).to_u64()
+        } else { b.to_u64() }
+        let mapped = cred_confusable(cp)
+        if cred_is_format_cp(cp) {
+            // dropped entirely: it was spliced in to break matching
+        } else if cred_is_space_cp(cp) {
+            buf.push_byte(32)
+        } else if cp >= 65281 && cp <= 65374 {
+            buf.push_byte((cp - 65248).to_u8())
+        } else if mapped != 0 {
+            buf.push_byte(mapped.to_u8())
+        } else {
+            let k: u64 = 0
+            loop {
+                if k >= need { break }
+                buf.push_byte(s.byte(i + k))
+                k = k + 1
+            }
+        }
+        i = i + need
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn cred_normalize(s: str) -> str {
+    let out = s.clone()
+    let round: u64 = 0
+    loop {
+        if round >= 3 { break }
+        let next = cred_strip_format(cred_decode_escapes(out))
+        if next == out { break }
+        out = next
+        round = round + 1
+    }
+    out
+}
+
+fn cred_raw_shape(v: str) -> bool {
     if v.contains("-----BEGIN") && v.contains("PRIVATE KEY") {
         return true
     }
@@ -753,18 +1054,21 @@ fn looks_like_credential_value(v: str) -> bool {
         return true
     }
     if v.starts_with("eyJ") && v.contains(".") { return true }
-    // AKIA/ASIA followed by 16 uppercase alphanumerics, anywhere.
+    // AKIA/ASIA + 16 uppercase alphanumerics, byte-compared only.
     let i: u64 = 0
     loop {
         if i + 20 > v.len() { break }
-        let head = v[i..i + 4]
-        if head == "AKIA" || head == "ASIA" {
+        let head_ok = (v.byte(i) == 65 && v.byte(i + 1) == 75
+                && v.byte(i + 2) == 73 && v.byte(i + 3) == 65)
+            || (v.byte(i) == 65 && v.byte(i + 1) == 83
+                && v.byte(i + 2) == 73 && v.byte(i + 3) == 65)
+        if head_ok {
             let ok = true
             let j: u64 = 4
             loop {
                 if j >= 20 { break }
                 let b = v.byte(i + j)
-                if !is_upper(b) && !is_digit(b) { ok = false }
+                if !(b >= 65 && b <= 90) && !is_digit(b) { ok = false }
                 j = j + 1
             }
             if ok { return true }
@@ -775,22 +1079,422 @@ fn looks_like_credential_value(v: str) -> bool {
 }
 
 // Any URL userinfo (scheme://user[:pass]@host) in a literal value
-// is a credential, whatever the variable is called: REDIS_URL,
-// AMQP_URL, a git remote with a token, and so on.
-fn value_has_url_credentials(v: str) -> bool {
-    let at = v.find("://") ?? v.len()
-    if at >= v.len() { return false }
-    let rest = v[at + 3..v.len()].clone()
-    let end = rest.len()
-    for sep in ["/", "?", "#"] {
-        let cut = rest.find(sep) ?? rest.len()
-        if cut < end { end = cut }
+// is a credential, whatever the variable is called.
+fn cred_url_credentials(v: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i + 2 >= v.len() { break }
+        if v.byte(i) == 58 && v.byte(i + 1) == 47 && v.byte(i + 2) == 47 {
+            let j = i + 3
+            loop {
+                if j >= v.len() { break }
+                let b = v.byte(j)
+                if b == 47 || b == 63 || b == 35 || b == 32 { break }
+                if b == 64 { return true }
+                j = j + 1
+            }
+        }
+        i = i + 1
     }
-    rest[0..end].contains("@")
+    false
+}
+
+fn cred_is_alnum_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || is_digit(b)
+}
+
+fn cred_is_sep_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 45 || b == 95 || b == 46
+}
+
+// A token prefix with separators spliced through it ("gh p_...",
+// "g-h-p-...") followed by a long token body. The body must look
+// like a token (digit or uppercase present, or very long) so an
+// innocent word after the same letters does not trip it.
+fn cred_stem_scan(norm: str) -> bool {
+    let lower = ascii_lower(norm)
+    for stem in ["ghp", "gho", "ghu", "ghs", "ghr", "githubpat",
+        "glpat", "xoxb", "xoxp", "xoxa", "xoxr", "xoxs", "sklive",
+        "rklive", "akia", "asia"] {
+        let start: u64 = 0
+        loop {
+            if start >= lower.len() { break }
+            let boundary = start == 0
+                || !cred_is_alnum_byte(lower.byte(start - 1))
+            if boundary && lower.byte(start) == stem.byte(0) {
+                let pos = start
+                let si: u64 = 0
+                let matched = true
+                loop {
+                    if si >= stem.len() { break }
+                    let seps: u64 = 0
+                    loop {
+                        if pos >= lower.len() || seps > 3 { break }
+                        if si == 0 || !cred_is_sep_byte(lower.byte(pos)) {
+                            break
+                        }
+                        pos = pos + 1
+                        seps = seps + 1
+                    }
+                    if pos >= lower.len()
+                        || lower.byte(pos) != stem.byte(si) {
+                        matched = false
+                        break
+                    }
+                    pos = pos + 1
+                    si = si + 1
+                }
+                if matched {
+                    let seps: u64 = 0
+                    loop {
+                        if pos >= lower.len() || seps > 3 { break }
+                        if !cred_is_sep_byte(lower.byte(pos)) { break }
+                        pos = pos + 1
+                        seps = seps + 1
+                    }
+                    let body: u64 = 0
+                    let has_digit = false
+                    let has_upper = false
+                    loop {
+                        if pos >= norm.len() { break }
+                        let b = norm.byte(pos)
+                        if !cred_is_alnum_byte(b) { break }
+                        if is_digit(b) { has_digit = true }
+                        if b >= 65 && b <= 90 { has_upper = true }
+                        body = body + 1
+                        pos = pos + 1
+                    }
+                    if body >= 16
+                        && (has_digit || has_upper || body >= 32) {
+                        return true
+                    }
+                }
+            }
+            start = start + 1
+        }
+    }
+    false
+}
+
+fn cred_sensitive_key(raw_key: str) -> bool {
+    let lower = ascii_lower(cred_normalize(raw_key))
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= lower.len() { break }
+        let b = lower.byte(i)
+        if b >= 97 && b <= 122 || is_digit(b) {
+            buf.push_byte(b)
+        } else if b == 45 || b == 46 || b == 95 {
+            buf.push_byte(95)
+        }
+        i = i + 1
+    }
+    let key = buf.to_str() ?? ""
+    if key == "key" || key == "sig" || key == "pwd" || key == "pass"
+        || key == "auth" || key == "dsn" || key == "bearer" {
+        return true
+    }
+    for needle in ["token", "secret", "password", "passwd", "api_key",
+        "apikey", "credential", "signature", "session", "private",
+        "access_key", "signing_key", "encryption", "authorization",
+        "client_secret", "passwd"] {
+        if key.contains(needle) { return true }
+    }
+    false
+}
+
+fn cred_placeholder(v: str) -> bool {
+    let lower = ascii_lower(v.trim())
+    if lower.is_empty() { return true }
+    for word in ["redacted", "example", "changeme", "placeholder",
+        "none", "null", "true", "false", "enabled", "disabled",
+        "required", "refresh", "bearer", "basic", "***", "...",
+        "your-token", "your_token", "xxxx", "todo"] {
+        if lower == word { return true }
+    }
+    if lower.len() >= 2 && lower.byte(0) == 36 && lower.byte(1) == 123 { return true }
+    if lower.starts_with("{{") { return true }
+    if lower.starts_with("<") && lower.ends_with(">") { return true }
+    false
+}
+
+// Sensitive key=value / key: value pairs anywhere in the value:
+// query strings, fragments, form bodies, header-ish text, and
+// "--flag=value" arguments all land here.
+fn cred_assignment_scan(norm: str) -> bool {
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    loop {
+        let at_end = i >= norm.len()
+        let b = if at_end { 38 } else { norm.byte(i) }
+        if at_end || b == 38 || b == 59 || b == 44 || b == 32
+            || b == 9 || b == 10 || b == 13 {
+            if i > seg_start {
+                let seg = norm[seg_start..i].clone()
+                if cred_segment_is_secret(seg) { return true }
+            }
+            seg_start = i + 1
+            if at_end { break }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn cred_segment_is_secret(seg: str) -> bool {
+    let eq: u64 = seg.len()
+    let i: u64 = 0
+    loop {
+        if i >= seg.len() { break }
+        let b = seg.byte(i)
+        if b == 61 || b == 58 {
+            // "https://..." — the scheme colon is not an assignment;
+            // a later "=" in the query still counts.
+            if b == 58 && i + 2 < seg.len() && seg.byte(i + 1) == 47
+                && seg.byte(i + 2) == 47 {
+                i = i + 3
+                continue
+            }
+            eq = i
+            break
+        }
+        i = i + 1
+    }
+    if eq >= seg.len() || eq == 0 { return false }
+    // Key is the part after the last ? # / " ' ( [ { before the
+    // separator, so "?token=..." and "--token=..." both resolve.
+    let key_start: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= eq { break }
+        let b = seg.byte(j)
+        if b == 63 || b == 35 || b == 47 || b == 34 || b == 39
+            || b == 40 || b == 91 || b == 123 {
+            key_start = j + 1
+        }
+        j = j + 1
+    }
+    let key = seg[key_start..eq].clone()
+    let value = seg[eq + 1..seg.len()].trim().clone()
+    if !cred_sensitive_key(key) { return false }
+    let bare = value.trim()
+    if bare.len() < 3 { return false }
+    !cred_placeholder(bare)
+}
+
+fn cred_b64_value(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { (b - 65).to_i64() }
+    else if b >= 97 && b <= 122 { (b - 71).to_i64() }
+    else if b >= 48 && b <= 57 { (b + 4).to_i64() }
+    else if b == 43 || b == 45 { 62 }
+    else if b == 47 || b == 95 { 63 }
+    else { -1 }
+}
+
+// Loose base64 decode for scanning (padding optional, url-safe
+// alphabet accepted). "" when the candidate is not base64.
+fn cred_b64_decode(cand: str) -> str {
+    let end = cand.len()
+    loop {
+        if end == 0 || cand.byte(end - 1) != 61 { break }
+        end = end - 1
+    }
+    if end < 8 || end % 4 == 1 { return "" }
+    let out = Vec.new<u8>()
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= end { break }
+        let v = cred_b64_value(cand.byte(i))
+        if v < 0 { return "" }
+        acc = (acc << 6) | v.to_u64()
+        nbits = nbits + 6
+        if nbits >= 8 {
+            nbits = nbits - 8
+            out.push(((acc >> nbits) & 255).to_u8())
+        }
+        i = i + 1
+    }
+    cred_sanitize(out)
+}
+
+fn cred_hex_decode(cand: str) -> str {
+    if cand.len() < 16 || cand.len() % 2 != 0 { return "" }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= cand.len() { break }
+        let hi = cred_hex_value(cand.byte(i))
+        let lo = cred_hex_value(cand.byte(i + 1))
+        if hi < 0 || lo < 0 { return "" }
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    cred_sanitize(out)
+}
+
+// "Authorization: Basic <base64>" and a bare "Basic <base64>"
+// whose payload decodes to user:password.
+fn cred_basic_scan(norm: str) -> bool {
+    let lower = ascii_lower(norm)
+    let i: u64 = 0
+    loop {
+        if i + 5 > lower.len() { break }
+        let is_basic = lower.byte(i) == 98 && lower.byte(i + 1) == 97
+            && lower.byte(i + 2) == 115 && lower.byte(i + 3) == 105
+            && lower.byte(i + 4) == 99
+        let boundary = i == 0 || !cred_is_alnum_byte(lower.byte(i - 1))
+        if is_basic && boundary {
+            let pos = i + 5
+            let seps: u64 = 0
+            loop {
+                if pos >= norm.len() || seps > 4 { break }
+                let b = norm.byte(pos)
+                if b != 32 && b != 9 && b != 58 && b != 61 && b != 45 {
+                    break
+                }
+                pos = pos + 1
+                seps = seps + 1
+            }
+            let cand_start = pos
+            loop {
+                if pos >= norm.len() { break }
+                let b = norm.byte(pos)
+                if !cred_is_alnum_byte(b) && b != 43 && b != 47
+                    && b != 61 && b != 45 && b != 95 {
+                    break
+                }
+                pos = pos + 1
+            }
+            if pos - cand_start >= 8 {
+                let cand = norm[cand_start..pos].clone()
+                let decoded = cred_b64_decode(cand)
+                if decoded.contains(":") { return true }
+                if lower.contains("authorization") { return true }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Base64 / hex wrapped credentials: decode candidate runs and
+// rescan the plaintext (bounded depth, so double wrapping is
+// caught without unbounded recursion).
+fn cred_encoded_scan(norm: str, depth: u64) -> bool {
+    if depth >= 2 || norm.len() > 16384 { return false }
+    // Whole value with whitespace removed (split base64).
+    let compact = norm.replace(" ", "").replace("\t", "")
+    if compact.len() >= 16 && compact.len() != norm.len() {
+        let decoded = cred_b64_decode(compact)
+        if !decoded.is_empty() && cred_scan(decoded, depth + 1) {
+            return true
+        }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= norm.len() { break }
+        let b = norm.byte(i)
+        let in_run = cred_is_alnum_byte(b) || b == 43 || b == 47
+            || b == 61 || b == 45 || b == 95
+        if !in_run {
+            i = i + 1
+            continue
+        }
+        let start = i
+        let all_hex = true
+        loop {
+            if i >= norm.len() { break }
+            let rb = norm.byte(i)
+            if !cred_is_alnum_byte(rb) && rb != 43 && rb != 47
+                && rb != 61 && rb != 45 && rb != 95 {
+                break
+            }
+            if cred_hex_value(rb) < 0 { all_hex = false }
+            i = i + 1
+        }
+        let run_len = i - start
+        if run_len >= 16 && run_len <= 8192 {
+            let run = norm[start..i].clone()
+            let decoded = cred_b64_decode(run.clone())
+            if decoded.len() >= 8 && cred_scan(decoded, depth + 1) {
+                return true
+            }
+            if all_hex && run_len >= 32 {
+                let hex_decoded = cred_hex_decode(run)
+                if hex_decoded.len() >= 8
+                    && cred_scan(hex_decoded, depth + 1) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn cred_scan(v: str, depth: u64) -> bool {
+    let norm = cred_normalize(v)
+    if cred_raw_shape(norm) { return true }
+    if cred_url_credentials(norm) { return true }
+    if cred_stem_scan(norm) { return true }
+    if cred_assignment_scan(norm) { return true }
+    if cred_basic_scan(norm) { return true }
+    cred_encoded_scan(norm, depth)
+}
+
+fn looks_like_credential_value(v: str) -> bool {
+    cred_scan(v, 0)
 }
 
 fn secret_value_error(v: str) -> bool {
-    looks_like_credential_value(v) || value_has_url_credentials(v)
+    cred_scan(v, 0)
+}
+
+// Entrypoint/cmd/health arguments are published in the image
+// config exactly like env values, so they get the same scan,
+// plus the two-argument flag form ("--password", "hunter2")
+// that no single argument reveals on its own.
+fn args_secret_error(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if secret_value_error(args[i]) { return true }
+        if i + 1 < args.len() {
+            let flag = args[i].trim()
+            let bare = flag.replace("-", "_")
+            let name = if bare.starts_with("__") {
+                bare[2..bare.len()].clone()
+            } else if bare.starts_with("_") {
+                bare[1..bare.len()].clone()
+            } else {
+                bare.clone()
+            }
+            if !flag.contains("=") && cred_sensitive_key(name)
+                && args[i + 1].trim().len() >= 3
+                && !cred_placeholder(args[i + 1]) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Paths rendered unquoted into a Dockerfile must be plain ASCII:
+// a Cyrillic or fullwidth homoglyph in ".env", "secret", "id_rsa",
+// or "/etc" renders identically to the refused name while
+// comparing unequal to every ASCII check.
+fn is_ascii_printable(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 33 || b > 126 { return false }
+        i = i + 1
+    }
+    true
 }
 
 fn is_root_part(part: str) -> bool {
@@ -824,7 +1528,10 @@ fn has_root_group(user: str) -> bool {
 // glob characters (*, ?, [], {} would expand over secret files),
 // no "$" (Dockerfile variable expansion), no ":", and never an
 // env/secret/key file in any case (.ENV, *.pem, id_rsa, ...).
+// ASCII only: a homoglyph ".env" or "id_rsa" must not slip past
+// the name checks by rendering like the refused file.
 fn is_safe_copy_source(src: str) -> bool {
+    if !is_ascii_printable(src) { return false }
     if src.is_empty() || src.starts_with("-") || src.starts_with("/")
         || src.contains(" ") || has_control(src) || src.contains("\\")
         || src.contains("$") || src.contains(":") || src.contains("*")
@@ -906,12 +1613,18 @@ fn generator_gate(m: Manifest) -> Result<(), str> {
             return .Err("cmd arguments must be non-empty single-line strings")
         }
     }
+    if args_secret_error(m.entrypoint) {
+        return .Err("entrypoint holds a credential-shaped literal; use secret_refs instead")
+    }
+    if args_secret_error(m.cmd) {
+        return .Err("cmd holds a credential-shaped literal; use secret_refs instead")
+    }
     for k in sorted_keys(m.env) {
         let v = m.env.lookup(k) ?? ""
         if !is_env_name(k) {
             return .Err("invalid environment variable name: ${k}")
         }
-        if has_control(v) {
+        if has_control(v) || has_unicode_line_sep(v) {
             return .Err("env.${k} must be single-line")
         }
         if looks_secret(k) && !v.is_empty() {
@@ -927,12 +1640,32 @@ fn generator_gate(m: Manifest) -> Result<(), str> {
         if is_reserved_label_key(k) {
             return .Err("label key is in the reserved org.opencontainers.* namespace: ${k}")
         }
-        if has_control(v) {
+        if has_control(v) || has_unicode_line_sep(v) {
             return .Err("label ${k} must be single-line")
         }
         if (looks_secret(k) && !v.is_empty()) || secret_value_error(v) {
             return .Err("label ${k} holds a literal secret; labels are published with the image")
         }
+    }
+    // Derived OCI labels (title/version/revision/source/created)
+    // render into the same LABEL lines as custom labels, so the
+    // generators enforce the same field formats validate_manifest
+    // reports: a newline/quote/unicode-separator in app or version
+    // must not reach a LABEL line through the title/version keys.
+    if !is_dns_label(m.app) {
+        return .Err("app must be a DNS label (it becomes the image title label): ${m.app}")
+    }
+    if !m.version.is_empty() && !is_version_label(m.version) {
+        return .Err("version must be a label like 1.4.2 (no spaces): ${m.version}")
+    }
+    if !m.revision.is_empty() && !is_revision_id(m.revision) {
+        return .Err("revision must be 7..64 hex characters (a commit id): ${m.revision}")
+    }
+    if !m.source.is_empty() && !is_source_uri(m.source) {
+        return .Err("source must be an https:// URI without userinfo, query, or fragment: ${m.source}")
+    }
+    if !m.created.is_empty() && !is_rfc3339_utc(m.created) {
+        return .Err("created must be UTC RFC 3339 (YYYY-MM-DDTHH:MM:SSZ): ${m.created}")
     }
     for ref in m.secret_refs {
         let parts = ref.split(":")
@@ -975,6 +1708,7 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
     let out = std.bytes.Bytes.new()
     out.push_str("# syntax=docker/dockerfile:1\n")
     out.push_str("# Generated by bloodstack-deploy. Edit the manifest, not this file.\n")
+    out.push_str("# COPY sources must be regular files/directories in the build context,\n# never symlinks: this generator cannot lstat the context (caps: []),\n# and a symlinked source can drag files outside the named path into\n# the image. Verify with: find . -type l  (see .dockerignore).\n")
     out.push_str("FROM ${m.base_image}\n")
     if !m.workdir.is_empty() {
         let bad = check_docker_value("workdir", m.workdir)
@@ -1022,7 +1756,18 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
 }
 
 pub fn dockerignore() -> str {
-    "# Generated by bloodstack-deploy.\n.git\n.github\n*.md\n.env\n.env.*\n!.env.example\n.envrc\n*.pem\n*.key\n*.p12\n*.pfx\nid_rsa*\nid_dsa*\nid_ecdsa*\nid_ed25519*\n.ssh\n.aws\n.gnupg\ncredentials\n.netrc\n.npmrc\n*.wal\n*.log\ntarget\nnode_modules\n.DS_Store\n"
+    // NOTE on symlinks: .dockerignore patterns match names, not
+    // file types, so no pattern here can exclude a symlink. A
+    // COPY source (or a file inside a copied directory) that is a
+    // symlink can pull its target into the image even when the
+    // named path looks safe, and this package cannot lstat the
+    // build context (caps: []). Before building, verify the
+    // context carries no symlinks you did not intend to ship:
+    //   find . -type l
+    // and keep secret files out of the context entirely, not
+    // merely ignored: an ignored-but-present secret is one
+    // symlink or pattern edit away from the image.
+    "# Generated by bloodstack-deploy.\n# symlink targets cannot be excluded by name patterns: verify the build\n# context with `find . -type l` before building, and keep secret\n# files out of the context entirely (see README).\n.git\n**/.git\n.github\n*.md\n.env\n.env.*\n**/.env\n**/.env.*\n!.env.example\n!**/.env.example\n.envrc\n**/.envrc\n*.pem\n**/*.pem\n*.key\n**/*.key\n*.p12\n**/*.p12\n*.pfx\n**/*.pfx\nid_rsa*\n**/id_rsa*\nid_dsa*\n**/id_dsa*\nid_ecdsa*\n**/id_ecdsa*\nid_ed25519*\n**/id_ed25519*\n.ssh\n**/.ssh\n.aws\n**/.aws\n.gnupg\n**/.gnupg\ncredentials\n**/credentials\n.netrc\n**/.netrc\n.npmrc\n**/.npmrc\n*.wal\n**/*.wal\n*.log\n**/*.log\ntarget\nnode_modules\n.DS_Store\n"
 }
 
 // ---------- OCI image config ----------
@@ -1253,8 +1998,11 @@ fn is_secret_key(key: str) -> bool {
 // Clean absolute path for unquoted Dockerfile/OCI contexts: no
 // spaces (flag smuggling), no "$" (variable expansion), no
 // backslash or control, no "." or ".." component (traversal such
-// as /usr/../etc), no empty component.
+// as /usr/../etc), no empty component. ASCII only, so a
+// homoglyph "/etc" or "/app" cannot render as a system path
+// while comparing unequal to one.
 fn is_abs_clean_path(path: str) -> bool {
+    if !is_ascii_printable(path) { return false }
     if !path.starts_with("/") || path.contains(" ") || has_control(path)
         || path.contains("\\") || path.contains("$")
         || path.contains(";") || path.contains("|") || path.contains("&")
@@ -1310,8 +2058,16 @@ fn is_revision_id(v: str) -> bool {
 }
 
 fn is_source_uri(v: str) -> bool {
+    // No userinfo (host check below), and no query/fragment raw
+    // or percent-encoded: the source label is published with the
+    // image, so "?token=..." / "#token" / "%23token" have no
+    // place in it.
+    let lower_v = ascii_lower(v)
     if !v.starts_with("https://") || v.len() <= 8 || v.contains(" ")
-        || has_control(v) || v.contains("\\") || secret_value_error(v) {
+        || has_control(v) || has_unicode_line_sep(v) || v.contains("\\")
+        || v.contains("?") || v.contains("#")
+        || lower_v.contains("%3f") || lower_v.contains("%23")
+        || secret_value_error(v) {
         return false
     }
     let rest = v[8..v.len()].clone()
@@ -1399,7 +2155,7 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
         if !is_env_name(k) {
             out.push(issue("error", "env.name", "env.${k}", "invalid environment variable name"))
         }
-        if has_control(v) {
+        if has_control(v) || has_unicode_line_sep(v) {
             out.push(issue("error", "env.newline", "env.${k}", "environment values must be single-line"))
         }
         if looks_secret(k) && !v.is_empty() {
@@ -1461,7 +2217,7 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
         if is_reserved_label_key(k) {
             out.push(issue("error", "label.reserved", "labels.${k}", "org.opencontainers.* labels come from manifest fields, not custom labels"))
         }
-        if has_control(v) {
+        if has_control(v) || has_unicode_line_sep(v) {
             out.push(issue("error", "label.value", "labels.${k}", "label values must be single-line"))
         }
         if (looks_secret(k) && !v.is_empty()) || secret_value_error(v) {
@@ -1507,6 +2263,12 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
         if arg.is_empty() || has_control(arg) {
             out.push(issue("error", "cmd.arg", "cmd", "cmd arguments must be non-empty single-line strings"))
         }
+    }
+    if args_secret_error(m.entrypoint) {
+        out.push(issue("error", "entrypoint.secret", "entrypoint", "entrypoint holds a credential-shaped literal; use secret_refs instead"))
+    }
+    if args_secret_error(m.cmd) {
+        out.push(issue("error", "cmd.secret", "cmd", "cmd holds a credential-shaped literal; use secret_refs instead"))
     }
     if !is_user_spec(m.user) {
         out.push(issue("error", "user.format", "user", "user must be name[:group] or uid[:gid]: ${m.user}"))
