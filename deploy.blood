@@ -1,0 +1,1541 @@
+namespace bloodstack_deploy
+
+// bloodstack-deploy: preview deploy tooling in pure Blood Lang.
+//
+// Everything here is a pure function from values to text or issues:
+// no filesystem, network, registry, or orchestrator access. The caller
+// owns building the image, pushing it, and applying the generated
+// Dockerfile / OCI config / rollback steps with its own tooling.
+//
+// Covered:
+//   * preview environment naming (DNS-safe, collision-resistant)
+//   * Dockerfile and .dockerignore generation for a single binary
+//   * OCI image config JSON and org.opencontainers.image.* labels
+//   * healthchecks rendered for Dockerfile, Compose, and Kubernetes
+//   * rollback plans that require a digest-pinned previous image
+//   * deploy manifest validation plus strict JSON parse/render
+
+pub struct Healthcheck {
+    pub path: str
+    pub port: u64
+    pub interval_s: u64
+    pub timeout_s: u64
+    pub start_period_s: u64
+    pub retries: u64
+    pub command: Vec<str>
+}
+
+pub fn Healthcheck.http(path: str, port: u64) -> Healthcheck {
+    Healthcheck {
+        path: path.clone(),
+        port: port,
+        interval_s: 30,
+        timeout_s: 5,
+        start_period_s: 10,
+        retries: 3,
+        command: Vec.new<str>(),
+    }
+}
+
+pub fn Healthcheck.exec(command: Vec<str>) -> Healthcheck {
+    Healthcheck {
+        path: "",
+        port: 0,
+        interval_s: 30,
+        timeout_s: 5,
+        start_period_s: 10,
+        retries: 3,
+        command: command.clone(),
+    }
+}
+
+pub struct Manifest {
+    pub app: str
+    pub image: str
+    pub base_image: str
+    pub binary_source: str
+    pub binary_path: str
+    pub extra_copies: Vec<str>
+    pub port: u64
+    pub replicas: u64
+    pub cpu_millicores: u64
+    pub memory_mib: u64
+    pub env: Map<str, str>
+    pub secret_refs: Vec<str>
+    pub domain: str
+    pub preview_ttl_hours: u64
+    pub health: Healthcheck
+    pub user: str
+    pub workdir: str
+    pub entrypoint: Vec<str>
+    pub cmd: Vec<str>
+    pub labels: Map<str, str>
+    pub diff_ids: Vec<str>
+    pub architecture: str
+    pub os: str
+    pub created: str
+    pub revision: str
+    pub source: str
+    pub version: str
+}
+
+pub fn Manifest.new(app: str, image: str) -> Manifest {
+    let entry = Vec.new<str>()
+    entry.push("/usr/local/bin/app")
+    Manifest {
+        app: app.clone(),
+        image: image.clone(),
+        base_image: "debian:bookworm-slim",
+        binary_source: "app",
+        binary_path: "/usr/local/bin/app",
+        extra_copies: Vec.new<str>(),
+        port: 8080,
+        replicas: 1,
+        cpu_millicores: 250,
+        memory_mib: 256,
+        env: Map.new<str, str>(),
+        secret_refs: Vec.new<str>(),
+        domain: "",
+        preview_ttl_hours: 72,
+        health: Healthcheck.http("/healthz", 0),
+        user: "10001:10001",
+        workdir: "/app",
+        entrypoint: entry,
+        cmd: Vec.new<str>(),
+        labels: Map.new<str, str>(),
+        diff_ids: Vec.new<str>(),
+        architecture: "amd64",
+        os: "linux",
+        created: "",
+        revision: "",
+        source: "",
+        version: "",
+    }
+}
+
+pub struct Issue {
+    pub severity: str
+    pub code: str
+    pub field: str
+    pub message: str
+}
+
+pub struct Preview {
+    pub app: str
+    pub branch: str
+    pub pr: u64
+    pub slug: str
+    pub env_name: str
+    pub namespace_name: str
+    pub hostname: str
+    pub url: str
+    pub image_tag: str
+}
+
+pub struct RollbackStep {
+    pub order: u64
+    pub title: str
+    pub command: str
+    pub verify: str
+    pub timeout_s: u64
+}
+
+pub struct RollbackPlan {
+    pub app: str
+    pub from_image: str
+    pub to_image: str
+    pub strategy: str
+    pub health_url: str
+    pub steps: Vec<RollbackStep>
+}
+
+// ---------- small helpers ----------
+
+fn is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+fn is_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn is_alpha(b: u8) -> bool { is_lower(b) || is_upper(b) }
+fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) }
+
+fn lower_byte(b: u8) -> u8 {
+    if is_upper(b) { b + 32 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        buf.push_byte(lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn contains_newline(s: str) -> bool {
+    s.contains("\n") || s.contains("\r")
+}
+
+fn sorted_keys(m: Map<str, str>) -> Vec<str> {
+    let keys = m.keys_view().to_vec()
+    keys.sort()
+    keys
+}
+
+pub fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let hex = "0123456789abcdef"
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_str("\\\"") }
+        else if b == 92 { buf.push_str("\\\\") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b == 8 { buf.push_str("\\b") }
+        else if b == 12 { buf.push_str("\\f") }
+        else if b < 32 {
+            buf.push_str("\\u00")
+            buf.push_byte(hex.byte((b / 16).to_u64()))
+            buf.push_byte(hex.byte((b % 16).to_u64()))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+fn json_str(s: str) -> str { "\"${json_escape(s)}\"" }
+
+fn json_str_array(items: Vec<str>) -> str {
+    let parts = Vec.new<str>()
+    for item in items { parts.push(json_str(item)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+// FNV-1a 32-bit, rendered as 8 lowercase hex digits. Deterministic
+// across runs and platforms; used only to disambiguate names, never
+// as a security digest.
+pub fn short_hash(s: str) -> str {
+    let h: u64 = 2166136261
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        h = ((h ^ s.byte(i).to_u64()) * 16777619) % 4294967296
+        i = i + 1
+    }
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let shift: u64 = 28
+    loop {
+        let digit = (h / pow2(shift)) % 16
+        buf.push_byte(hex.byte(digit))
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+    buf.to_str() ?? "00000000"
+}
+
+fn pow2(n: u64) -> u64 {
+    let out: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out = out * 2
+        i = i + 1
+    }
+    out
+}
+
+// ---------- naming ----------
+
+// DNS-label-safe slug: lowercase alphanumerics and single dashes,
+// never leading or trailing with a dash. Non-ASCII bytes are dropped
+// into separators, so "feat/Üser Profile!" becomes "feat-ser-profile".
+pub fn slugify(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let pending_dash = false
+    let wrote = false
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = lower_byte(s.byte(i))
+        if is_lower(b) || is_digit(b) {
+            if pending_dash && wrote { buf.push_byte(45) }
+            pending_dash = false
+            buf.push_byte(b)
+            wrote = true
+        } else {
+            pending_dash = true
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn is_dns_label(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 { return false }
+    if !is_lower(s.byte(0)) && !is_digit(s.byte(0)) { return false }
+    let last = s.byte(s.len() - 1)
+    if !is_lower(last) && !is_digit(last) { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !is_lower(b) && !is_digit(b) && b != 45 { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn is_hostname(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    if s.starts_with(".") || s.ends_with(".") || s.contains("..") { return false }
+    let labels = s.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if !is_dns_label(label) { return false }
+    }
+    // Final label must not be all digits (that would be an IP-ish name).
+    let tld = labels[labels.len() - 1]
+    let all_digit = true
+    let i: u64 = 0
+    loop {
+        if i >= tld.len() { break }
+        if !is_digit(tld.byte(i)) { all_digit = false }
+        i = i + 1
+    }
+    !all_digit
+}
+
+pub fn is_env_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    if !is_alpha(first) && first != 95 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !is_alnum(b) && b != 95 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Truncate a slug to `max` bytes, replacing the cut tail with a hash
+// of the full input so two long names that share a prefix still get
+// different environments.
+fn truncate_slug(full: str, max: u64) -> str {
+    if full.len() <= max { return full.clone() }
+    let keep = max - 9
+    let head = full[0..keep].clone()
+    let trimmed = trim_dashes(head)
+    "${trimmed}-${short_hash(full)}"
+}
+
+fn trim_dashes(s: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= s.len() || s.byte(start) != 45 { break }
+        start = start + 1
+    }
+    let end = s.len()
+    loop {
+        if end <= start || s.byte(end - 1) != 45 { break }
+        end = end - 1
+    }
+    if end <= start { return "" }
+    s[start..end].clone()
+}
+
+// Preview environment for one branch / pull request.
+//
+// env_name / namespace_name: "preview-<app>-<branch>" (or "...-pr-<n>-<branch>"),
+// capped at the 63-byte DNS label limit with a hash suffix when cut.
+// hostname: "<env_name>.<domain>" when a domain is given.
+// image_tag: "preview-<slug>-<hash8>", always carrying the hash so a
+// rebuilt preview never silently reuses another branch's tag.
+pub fn preview_env(app: str, branch: str, pr: u64, domain: str) -> Result<Preview, str> {
+    let app_slug = slugify(app)
+    if app_slug.is_empty() { return .Err("app name has no usable characters: ${app}") }
+    let branch_slug = slugify(branch)
+    if branch_slug.is_empty() && pr == 0 {
+        return .Err("preview needs a branch name or a pull request number")
+    }
+    if !domain.is_empty() && !is_hostname(domain) {
+        return .Err("preview domain is not a valid hostname: ${domain}")
+    }
+    let slug = if pr > 0 && !branch_slug.is_empty() {
+        "${app_slug}-pr-${pr}-${branch_slug}"
+    } else if pr > 0 {
+        "${app_slug}-pr-${pr}"
+    } else {
+        "${app_slug}-${branch_slug}"
+    }
+    let env_name = truncate_slug("preview-${slug}", 63)
+    let hostname = if domain.is_empty() { "" } else { "${env_name}.${domain}" }
+    let url = if hostname.is_empty() { "" } else { "https://${hostname}" }
+    .Ok(Preview {
+        app: app_slug,
+        branch: branch.clone(),
+        pr: pr,
+        slug: slug.clone(),
+        env_name: env_name.clone(),
+        namespace_name: env_name,
+        hostname: hostname,
+        url: url,
+        image_tag: truncate_slug("preview-${slug}-${short_hash(slug)}", 128),
+    })
+}
+
+// Image tag for a build: "<branch-slug>-<short commit>", Docker-tag
+// legal (starts alphanumeric, <= 128 chars).
+pub fn image_tag_for(branch: str, commit: str) -> Result<str, str> {
+    let slug = slugify(branch)
+    if slug.is_empty() { return .Err("branch name has no usable characters: ${branch}") }
+    let short = ascii_lower(commit.trim())
+    if short.len() < 7 { return .Err("commit must be at least 7 characters: ${commit}") }
+    let i: u64 = 0
+    loop {
+        if i >= short.len() { break }
+        if !is_hex(short.byte(i)) { return .Err("commit is not hexadecimal: ${commit}") }
+        i = i + 1
+    }
+    let cut = if short.len() > 12 { short[0..12].clone() } else { short }
+    .Ok(truncate_slug("${slug}-${cut}", 128))
+}
+
+pub fn is_preview_expired(created_unix: u64, ttl_hours: u64, now_unix: u64) -> bool {
+    if ttl_hours == 0 { return false }
+    now_unix >= created_unix + ttl_hours * 3600
+}
+
+// ---------- image references ----------
+
+pub fn is_digest(s: str) -> bool {
+    if !s.starts_with("sha256:") { return false }
+    let hex = s[7..s.len()]
+    if hex.len() != 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= hex.len() { break }
+        let b = hex.byte(i)
+        if !is_digit(b) && !(b >= 97 && b <= 102) { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn image_digest(ref: str) -> str {
+    let at = ref.find("@") ?? ref.len()
+    if at >= ref.len() { return "" }
+    ref[at + 1..ref.len()].clone()
+}
+
+pub fn is_pinned_image(ref: str) -> bool {
+    is_digest(image_digest(ref))
+}
+
+pub fn image_tag(ref: str) -> str {
+    let name = ref.split("@")[0]
+    let slash = last_index(name, 47)
+    let colon = last_index(name, 58)
+    if colon <= slash { return "" }
+    name[colon + 1..name.len()].clone()
+}
+
+fn last_index(s: str, byte: u8) -> u64 {
+    let found = s.len()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == byte { found = i }
+        i = i + 1
+    }
+    if found == s.len() { 0 } else { found }
+}
+
+fn has_byte(s: str, byte: u8) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == byte { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Conservative OCI/Docker reference check: lowercase repository path,
+// optional registry host[:port], optional :tag, optional @sha256:digest.
+pub fn is_image_ref(ref: str) -> bool {
+    if ref.is_empty() || ref.len() > 512 || contains_newline(ref) || ref.contains(" ") {
+        return false
+    }
+    let digest = image_digest(ref)
+    if has_byte(ref, 64) && !is_digest(digest) { return false }
+    let name_and_tag = ref.split("@")[0]
+    let tag = image_tag(ref)
+    if !tag.is_empty() {
+        if tag.len() > 128 { return false }
+        let first = tag.byte(0)
+        if !is_alnum(first) && first != 95 { return false }
+        let i: u64 = 0
+        loop {
+            if i >= tag.len() { break }
+            let b = tag.byte(i)
+            if !is_alnum(b) && b != 95 && b != 46 && b != 45 { return false }
+            i = i + 1
+        }
+    }
+    let repo = if tag.is_empty() {
+        name_and_tag.clone()
+    } else {
+        name_and_tag[0..name_and_tag.len() - tag.len() - 1].clone()
+    }
+    if repo.is_empty() || repo.starts_with("/") || repo.ends_with("/") || repo.contains("//") {
+        return false
+    }
+    let parts = repo.split("/")
+    let idx: u64 = 0
+    loop {
+        if idx >= parts.len() { break }
+        let part = parts[idx]
+        if part.is_empty() { return false }
+        // First component may be a registry host with a port.
+        let is_registry = idx == 0 && parts.len() > 1 && (part.contains(".") || part.contains(":") || part == "localhost")
+        if is_registry {
+            let host = part.split(":")[0]
+            if host != "localhost" && !is_hostname(host) { return false }
+            if part.contains(":") {
+                let port_text = part[host.len() + 1..part.len()]
+                let port: Option<u64> = try std.num.parse_u64(port_text)
+                if port is .None { return false }
+                let p = port ?? 0
+                if p == 0 || p > 65535 { return false }
+            }
+        } else {
+            let i: u64 = 0
+            loop {
+                if i >= part.len() { break }
+                let b = part.byte(i)
+                if !is_lower(b) && !is_digit(b) && b != 46 && b != 95 && b != 45 {
+                    return false
+                }
+                i = i + 1
+            }
+            let first = part.byte(0)
+            let last = part.byte(part.len() - 1)
+            if !is_lower(first) && !is_digit(first) { return false }
+            if !is_lower(last) && !is_digit(last) { return false }
+        }
+        idx = idx + 1
+    }
+    true
+}
+
+// ---------- healthchecks ----------
+
+fn issue(severity: str, code: str, field: str, message: str) -> Issue {
+    Issue { severity: severity.clone(), code: code.clone(), field: field.clone(), message: message.clone() }
+}
+
+pub fn validate_healthcheck(h: Healthcheck) -> Vec<Issue> {
+    let out = Vec.new<Issue>()
+    let has_path = !h.path.is_empty()
+    let has_command = !h.command.is_empty()
+    if has_path && has_command {
+        out.push(issue("error", "health.ambiguous", "health", "set either an HTTP path or an exec command, not both"))
+    }
+    if !has_path && !has_command {
+        out.push(issue("error", "health.missing", "health", "healthcheck needs an HTTP path or an exec command"))
+    }
+    if has_path && !h.path.starts_with("/") {
+        out.push(issue("error", "health.path", "health.path", "health path must start with /: ${h.path}"))
+    }
+    if contains_newline(h.path) || h.path.contains(" ") {
+        out.push(issue("error", "health.path", "health.path", "health path must not contain spaces or newlines"))
+    }
+    if h.port > 65535 {
+        out.push(issue("error", "health.port", "health.port", "health port out of range: ${h.port}"))
+    }
+    if h.interval_s == 0 || h.interval_s > 3600 {
+        out.push(issue("error", "health.interval", "health.interval_s", "interval must be 1..3600 seconds"))
+    }
+    if h.timeout_s == 0 || h.timeout_s > 600 {
+        out.push(issue("error", "health.timeout", "health.timeout_s", "timeout must be 1..600 seconds"))
+    }
+    if h.timeout_s >= h.interval_s && h.interval_s > 0 {
+        out.push(issue("warning", "health.timeout_ge_interval", "health.timeout_s", "timeout should be shorter than the interval"))
+    }
+    if h.start_period_s > 3600 {
+        out.push(issue("error", "health.start_period", "health.start_period_s", "start period must be at most 3600 seconds"))
+    }
+    if h.retries == 0 || h.retries > 20 {
+        out.push(issue("error", "health.retries", "health.retries", "retries must be 1..20"))
+    }
+    for arg in h.command {
+        if arg.is_empty() || contains_newline(arg) {
+            out.push(issue("error", "health.command", "health.command", "health command arguments must be non-empty single-line strings"))
+        }
+    }
+    out
+}
+
+// Exec-form probe command. For HTTP checks the app binary itself is
+// invoked as `<binary> --healthcheck <url>`: minimal images have no
+// curl or wget, so the binary must implement that flag (exit 0 when
+// healthy). Kubernetes probes below use httpGet and need no flag.
+pub fn healthcheck_command(h: Healthcheck, binary_path: str, app_port: u64) -> Vec<str> {
+    if !h.command.is_empty() { return h.command.clone() }
+    let port = if h.port == 0 { app_port } else { h.port }
+    let out = Vec.new<str>()
+    out.push(binary_path.clone())
+    out.push("--healthcheck")
+    out.push("http://127.0.0.1:${port}${h.path}")
+    out
+}
+
+pub fn dockerfile_healthcheck(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str, str> {
+    let issues = validate_healthcheck(h)
+    if has_errors(issues) { return .Err(format_issues(issues)) }
+    let cmd = healthcheck_command(h, binary_path, app_port)
+    .Ok("HEALTHCHECK --interval=${h.interval_s}s --timeout=${h.timeout_s}s --start-period=${h.start_period_s}s --retries=${h.retries} CMD ${json_str_array(cmd)}")
+}
+
+pub fn compose_healthcheck(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str, str> {
+    let issues = validate_healthcheck(h)
+    if has_errors(issues) { return .Err(format_issues(issues)) }
+    let cmd = healthcheck_command(h, binary_path, app_port)
+    let test_cmd = Vec.new<str>()
+    test_cmd.push("CMD")
+    for arg in cmd { test_cmd.push(arg.clone()) }
+    .Ok("    healthcheck:\n      test: ${json_str_array(test_cmd)}\n      interval: ${h.interval_s}s\n      timeout: ${h.timeout_s}s\n      start_period: ${h.start_period_s}s\n      retries: ${h.retries}\n")
+}
+
+// Kubernetes liveness + readiness probes. Readiness uses a shorter
+// failure threshold so traffic drains before the container restarts.
+pub fn k8s_probes(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str, str> {
+    let issues = validate_healthcheck(h)
+    if has_errors(issues) { return .Err(format_issues(issues)) }
+    let port = if h.port == 0 { app_port } else { h.port }
+    if h.command.is_empty() {
+        .Ok("          livenessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: 2\n")
+    } else {
+        let cmd = json_str_array(healthcheck_command(h, binary_path, app_port))
+        .Ok("          livenessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: 2\n")
+    }
+}
+
+// ---------- OCI labels / annotations ----------
+
+pub fn oci_labels(m: Manifest) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for k in sorted_keys(m.labels) {
+        out.insert(k.clone(), m.labels.lookup(k) ?? "")
+    }
+    if !m.version.is_empty() { out.insert("org.opencontainers.image.version", m.version.clone()) }
+    if !m.revision.is_empty() { out.insert("org.opencontainers.image.revision", m.revision.clone()) }
+    if !m.source.is_empty() { out.insert("org.opencontainers.image.source", m.source.clone()) }
+    if !m.created.is_empty() { out.insert("org.opencontainers.image.created", m.created.clone()) }
+    out.insert("org.opencontainers.image.title", m.app.clone())
+    out
+}
+
+// Annotations are the same map; registries and runtimes read them
+// from the manifest rather than the image config.
+pub fn oci_annotations(m: Manifest) -> Map<str, str> {
+    oci_labels(m)
+}
+
+// ---------- Dockerfile ----------
+
+fn docker_quote(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92 || b == 34 || b == 36 { buf.push_byte(92) }
+        buf.push_byte(b)
+        i = i + 1
+    }
+    "\"${buf.to_str() ?? ""}\""
+}
+
+fn check_docker_value(field: str, value: str) -> Result<(), str> {
+    if contains_newline(value) {
+        return .Err("${field} must not contain newlines")
+    }
+    .Ok(())
+}
+
+// Single-binary runtime image. The binary is expected prebuilt in the
+// build context (binary_source); this generator never invents a build
+// stage for a toolchain it cannot see. Runs non-root, exposes one
+// port, carries OCI labels, and self-healthchecks via the binary.
+pub fn dockerfile(m: Manifest) -> Result<str, str> {
+    if m.base_image.is_empty() { return .Err("base_image is empty") }
+    if !is_image_ref(m.base_image) { return .Err("base_image is not a valid image reference: ${m.base_image}") }
+    if m.binary_source.is_empty() || contains_newline(m.binary_source) || m.binary_source.contains(" ") {
+        return .Err("binary_source must be a single build-context path")
+    }
+    if !m.binary_path.starts_with("/") || contains_newline(m.binary_path) || m.binary_path.contains(" ") {
+        return .Err("binary_path must be an absolute path without spaces: ${m.binary_path}")
+    }
+    if m.port == 0 || m.port > 65535 { return .Err("port out of range: ${m.port}") }
+    if m.entrypoint.is_empty() { return .Err("entrypoint is empty") }
+    let hc = dockerfile_healthcheck(m.health, m.binary_path, m.port)
+    if hc is .Err(msg) { return .Err(msg.clone()) }
+    let health_line = match hc { .Ok(v) => v, .Err(_) => "" }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("# syntax=docker/dockerfile:1\n")
+    out.push_str("# Generated by bloodstack-deploy. Edit the manifest, not this file.\n")
+    out.push_str("FROM ${m.base_image}\n")
+    if !m.workdir.is_empty() {
+        let bad = check_docker_value("workdir", m.workdir)
+        if bad is .Err(msg) { return .Err(msg.clone()) }
+        out.push_str("WORKDIR ${m.workdir}\n")
+    }
+    out.push_str("COPY ${m.binary_source} ${m.binary_path}\n")
+    for extra in m.extra_copies {
+        let at = extra.find(":") ?? extra.len()
+        if at == 0 || at >= extra.len() - 1 {
+            return .Err("extra_copies entries must be \"source:/absolute/dest\": ${extra}")
+        }
+        let src = extra[0..at]
+        let dst = extra[at + 1..extra.len()]
+        if contains_newline(extra) || src.contains(" ") || !dst.starts_with("/") || dst.contains(" ") {
+            return .Err("extra_copies entry is not a safe copy: ${extra}")
+        }
+        out.push_str("COPY ${src} ${dst}\n")
+    }
+    for k in sorted_keys(m.env) {
+        let v = m.env.lookup(k) ?? ""
+        if !is_env_name(k) { return .Err("invalid environment variable name: ${k}") }
+        let bad = check_docker_value("env.${k}", v)
+        if bad is .Err(msg) { return .Err(msg.clone()) }
+        out.push_str("ENV ${k}=${docker_quote(v)}\n")
+    }
+    let labels = oci_labels(m)
+    for k in sorted_keys(labels) {
+        let v = labels.lookup(k) ?? ""
+        let bad = check_docker_value("label ${k}", v)
+        if bad is .Err(msg) { return .Err(msg.clone()) }
+        out.push_str("LABEL ${k}=${docker_quote(v)}\n")
+    }
+    if !m.user.is_empty() {
+        let bad = check_docker_value("user", m.user)
+        if bad is .Err(msg) { return .Err(msg.clone()) }
+        out.push_str("USER ${m.user}\n")
+    }
+    out.push_str("EXPOSE ${m.port}\n")
+    out.push_str("${health_line}\n")
+    out.push_str("ENTRYPOINT ${json_str_array(m.entrypoint)}\n")
+    if !m.cmd.is_empty() {
+        out.push_str("CMD ${json_str_array(m.cmd)}\n")
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn dockerignore() -> str {
+    "# Generated by bloodstack-deploy.\n.git\n.github\n*.md\n.env\n.env.*\n!.env.example\n*.wal\n*.log\ntarget\nnode_modules\n.DS_Store\n"
+}
+
+// ---------- OCI image config ----------
+
+// OCI image-spec config JSON (the blob a manifest points at).
+// Healthcheck is a Docker extension carried inside config; strict
+// OCI consumers ignore unknown fields. diff_ids are the uncompressed
+// layer digests the caller computed while building layers.
+pub fn oci_config_json(m: Manifest) -> Result<str, str> {
+    if m.port == 0 || m.port > 65535 { return .Err("port out of range: ${m.port}") }
+    if m.entrypoint.is_empty() { return .Err("entrypoint is empty") }
+    for d in m.diff_ids {
+        if !is_digest(d) { return .Err("diff_id is not a sha256 digest: ${d}") }
+    }
+    let issues = validate_healthcheck(m.health)
+    if has_errors(issues) { return .Err(format_issues(issues)) }
+    let cmd = healthcheck_command(m.health, m.binary_path, m.port)
+    let test_cmd = Vec.new<str>()
+    test_cmd.push("CMD")
+    for arg in cmd { test_cmd.push(arg.clone()) }
+
+    let env_parts = Vec.new<str>()
+    for k in sorted_keys(m.env) {
+        env_parts.push(json_str("${k}=${m.env.lookup(k) ?? ""}"))
+    }
+    let labels = oci_labels(m)
+    let label_parts = Vec.new<str>()
+    for k in sorted_keys(labels) {
+        label_parts.push("${json_str(k)}: ${json_str(labels.lookup(k) ?? "")}")
+    }
+    let diff_parts = Vec.new<str>()
+    for d in m.diff_ids { diff_parts.push(json_str(d)) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  \"architecture\": ${json_str(m.architecture)},\n")
+    out.push_str("  \"os\": ${json_str(m.os)},\n")
+    if !m.created.is_empty() {
+        out.push_str("  \"created\": ${json_str(m.created)},\n")
+    }
+    out.push_str("  \"config\": {\n")
+    out.push_str("    \"User\": ${json_str(m.user)},\n")
+    out.push_str("    \"ExposedPorts\": {\"${m.port}/tcp\": {}},\n")
+    out.push_str("    \"Env\": [${std.text.join(env_parts, ", ")}],\n")
+    out.push_str("    \"Entrypoint\": ${json_str_array(m.entrypoint)},\n")
+    if !m.cmd.is_empty() {
+        out.push_str("    \"Cmd\": ${json_str_array(m.cmd)},\n")
+    }
+    out.push_str("    \"WorkingDir\": ${json_str(m.workdir)},\n")
+    out.push_str("    \"Labels\": {${std.text.join(label_parts, ", ")}},\n")
+    out.push_str("    \"Healthcheck\": {\n")
+    out.push_str("      \"Test\": ${json_str_array(test_cmd)},\n")
+    out.push_str("      \"Interval\": ${m.health.interval_s * 1000000000},\n")
+    out.push_str("      \"Timeout\": ${m.health.timeout_s * 1000000000},\n")
+    out.push_str("      \"StartPeriod\": ${m.health.start_period_s * 1000000000},\n")
+    out.push_str("      \"Retries\": ${m.health.retries}\n")
+    out.push_str("    }\n")
+    out.push_str("  },\n")
+    out.push_str("  \"rootfs\": {\n")
+    out.push_str("    \"type\": \"layers\",\n")
+    out.push_str("    \"diff_ids\": [${std.text.join(diff_parts, ", ")}]\n")
+    out.push_str("  },\n")
+    out.push_str("  \"history\": [\n")
+    out.push_str("    {\"created\": ${json_str(m.created)}, \"created_by\": \"bloodstack-deploy\", \"comment\": ${json_str(m.app)}}\n")
+    out.push_str("  ]\n")
+    out.push_str("}\n")
+    .Ok(out.to_str() ?? "")
+}
+
+// ---------- manifest validation ----------
+
+pub fn has_errors(issues: Vec<Issue>) -> bool {
+    for i in issues {
+        if i.severity == "error" { return true }
+    }
+    false
+}
+
+pub fn format_issues(issues: Vec<Issue>) -> str {
+    let parts = Vec.new<str>()
+    for i in issues {
+        parts.push("${i.severity} [${i.code}] ${i.field}: ${i.message}")
+    }
+    std.text.join(parts, "\n")
+}
+
+fn looks_secret(name: str) -> bool {
+    let upper = ascii_upper(name)
+    upper.contains("PASSWORD") || upper.contains("SECRET") || upper.contains("TOKEN") || upper.contains("API_KEY") || upper.contains("PRIVATE_KEY")
+}
+
+fn ascii_upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if is_lower(b) { buf.push_byte(b - 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn is_label_key(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 || contains_newline(s) || s.contains(" ") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !is_alnum(b) && b != 46 && b != 45 && b != 95 && b != 47 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Validate a deploy manifest. `production` tightens the rules that
+// preview environments may relax: digest-pinned image, non-root user,
+// at least two replicas (warning), no mutable base image.
+pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
+    let out = Vec.new<Issue>()
+    if !is_dns_label(m.app) {
+        out.push(issue("error", "app.name", "app", "app must be a DNS label (lowercase, digits, dashes): ${m.app}"))
+    }
+    if !is_image_ref(m.image) {
+        out.push(issue("error", "image.ref", "image", "image is not a valid OCI reference: ${m.image}"))
+    } else {
+        if production && !is_pinned_image(m.image) {
+            out.push(issue("error", "image.unpinned", "image", "production image must be digest-pinned (name@sha256:...)"))
+        }
+        if image_tag(m.image) == "latest" || (image_tag(m.image).is_empty() && !is_pinned_image(m.image)) {
+            let sev = if production { "error" } else { "warning" }
+            out.push(issue(sev, "image.latest", "image", "image uses a mutable tag; pin a version or digest"))
+        }
+    }
+    if !m.base_image.is_empty() {
+        if !is_image_ref(m.base_image) {
+            out.push(issue("error", "base.ref", "base_image", "base_image is not a valid OCI reference: ${m.base_image}"))
+        } else if image_tag(m.base_image) == "latest" || (image_tag(m.base_image).is_empty() && !is_pinned_image(m.base_image)) {
+            out.push(issue("warning", "base.latest", "base_image", "base image uses a mutable tag; pin a version or digest"))
+        }
+    }
+    if m.port == 0 || m.port > 65535 {
+        out.push(issue("error", "port.range", "port", "port must be 1..65535: ${m.port}"))
+    } else if m.port < 1024 {
+        out.push(issue("warning", "port.privileged", "port", "port below 1024 needs privileges a non-root user may not have"))
+    }
+    if m.replicas == 0 || m.replicas > 100 {
+        out.push(issue("error", "replicas.range", "replicas", "replicas must be 1..100: ${m.replicas}"))
+    } else if production && m.replicas < 2 {
+        out.push(issue("warning", "replicas.single", "replicas", "production runs a single replica; a restart means downtime"))
+    }
+    if m.cpu_millicores < 50 || m.cpu_millicores > 64000 {
+        out.push(issue("error", "cpu.range", "cpu_millicores", "cpu_millicores must be 50..64000: ${m.cpu_millicores}"))
+    }
+    if m.memory_mib < 32 || m.memory_mib > 262144 {
+        out.push(issue("error", "memory.range", "memory_mib", "memory_mib must be 32..262144: ${m.memory_mib}"))
+    }
+    for k in sorted_keys(m.env) {
+        let v = m.env.lookup(k) ?? ""
+        if !is_env_name(k) {
+            out.push(issue("error", "env.name", "env.${k}", "invalid environment variable name"))
+        }
+        if contains_newline(v) {
+            out.push(issue("error", "env.newline", "env.${k}", "environment values must be single-line"))
+        }
+        if looks_secret(k) && !v.is_empty() {
+            out.push(issue("error", "env.secret_literal", "env.${k}", "secret-looking variable holds a literal value; use secret_refs instead"))
+        }
+    }
+    let seen_secrets = Vec.new<str>()
+    for ref in m.secret_refs {
+        let name = ref.split(":")[0]
+        if !is_dns_label(name) || name.is_empty() || contains_newline(ref) || ref.contains(" ") {
+            out.push(issue("error", "secret.ref", "secret_refs", "secret reference must be \"name\" or \"name:key\": ${ref}"))
+        }
+        if seen_secrets.contains(ref) {
+            out.push(issue("error", "secret.duplicate", "secret_refs", "duplicate secret reference: ${ref}"))
+        }
+        seen_secrets.push(ref.clone())
+        if m.env.contains(ascii_upper(name.replace("-", "_"))) {
+            out.push(issue("warning", "secret.shadowed", "secret_refs", "secret ${ref} may be shadowed by a literal env variable"))
+        }
+    }
+    if !m.domain.is_empty() && !is_hostname(m.domain) {
+        out.push(issue("error", "domain.hostname", "domain", "domain is not a valid hostname: ${m.domain}"))
+    }
+    if !production && m.preview_ttl_hours == 0 {
+        out.push(issue("warning", "preview.ttl", "preview_ttl_hours", "preview has no TTL and will never be cleaned up automatically"))
+    }
+    if m.preview_ttl_hours > 720 {
+        out.push(issue("error", "preview.ttl", "preview_ttl_hours", "preview TTL must be at most 720 hours (30 days)"))
+    } else if !production && m.preview_ttl_hours > 168 {
+        out.push(issue("warning", "preview.ttl_long", "preview_ttl_hours", "preview TTL over 7 days; previews are usually short-lived"))
+    }
+    for hi in validate_healthcheck(m.health) { out.push(hi.clone()) }
+    if m.health.port != 0 && m.health.port != m.port {
+        out.push(issue("warning", "health.port_mismatch", "health.port", "health port differs from the app port"))
+    }
+    if m.user.is_empty() || m.user == "root" || m.user == "0" || m.user.starts_with("0:") {
+        let sev = if production { "error" } else { "warning" }
+        out.push(issue(sev, "user.root", "user", "container should run as a non-root user"))
+    }
+    if !m.binary_path.starts_with("/") || m.binary_path.contains("..") {
+        out.push(issue("error", "binary.path", "binary_path", "binary_path must be an absolute path inside the image"))
+    }
+    if m.entrypoint.is_empty() {
+        out.push(issue("error", "entrypoint.empty", "entrypoint", "entrypoint is empty"))
+    }
+    for k in sorted_keys(m.labels) {
+        if !is_label_key(k) {
+            out.push(issue("error", "label.key", "labels.${k}", "invalid label key"))
+        }
+        if contains_newline(m.labels.lookup(k) ?? "") {
+            out.push(issue("error", "label.value", "labels.${k}", "label values must be single-line"))
+        }
+    }
+    for d in m.diff_ids {
+        if !is_digest(d) {
+            out.push(issue("error", "diff_id.digest", "diff_ids", "diff_id is not a sha256 digest: ${d}"))
+        }
+    }
+    if m.architecture != "amd64" && m.architecture != "arm64" && m.architecture != "arm" && m.architecture != "386" && m.architecture != "riscv64" {
+        out.push(issue("error", "arch.unknown", "architecture", "unknown architecture: ${m.architecture}"))
+    }
+    if m.os != "linux" && m.os != "windows" && m.os != "darwin" {
+        out.push(issue("error", "os.unknown", "os", "unknown os: ${m.os}"))
+    }
+    if !m.created.is_empty() && !m.created.ends_with("Z") {
+        out.push(issue("warning", "created.format", "created", "created should be an RFC 3339 UTC timestamp ending in Z"))
+    }
+    out
+}
+
+// ---------- rollback ----------
+
+// Build an ordered rollback plan. The previous image must be
+// digest-pinned: rolling back to a mutable tag can land on bits that
+// were never the ones that ran before.
+pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strategy: str) -> Result<RollbackPlan, str> {
+    if !is_dns_label(m.app) { return .Err("app must be a DNS label: ${m.app}") }
+    if !is_image_ref(current_image) { return .Err("current image is not a valid OCI reference: ${current_image}") }
+    if !is_image_ref(previous_image) { return .Err("previous image is not a valid OCI reference: ${previous_image}") }
+    if !is_pinned_image(previous_image) {
+        return .Err("previous image must be digest-pinned to roll back safely: ${previous_image}")
+    }
+    if current_image == previous_image {
+        return .Err("current and previous images are identical; nothing to roll back")
+    }
+    if strategy != "canary" && strategy != "blue-green" && strategy != "recreate" {
+        return .Err("strategy must be canary, blue-green, or recreate: ${strategy}")
+    }
+    let health_issues = validate_healthcheck(m.health)
+    if has_errors(health_issues) { return .Err(format_issues(health_issues)) }
+    let health_path = if m.health.path.is_empty() { "/healthz" } else { m.health.path.clone() }
+    let health_url = if m.domain.is_empty() {
+        "http://127.0.0.1:${m.port}${health_path}"
+    } else {
+        "https://${m.domain}${health_path}"
+    }
+    let steps = Vec.new<RollbackStep>()
+    let order: u64 = 1
+    steps.push(RollbackStep {
+        order: order,
+        title: "Freeze deploys",
+        command: "kubectl annotate deployment/${m.app} bloodstack.dev/deploy-freeze=rollback --overwrite".clone(),
+        verify: "No new rollout starts while the rollback runs",
+        timeout_s: 60,
+    })
+    order = order + 1
+    steps.push(RollbackStep {
+        order: order,
+        title: "Snapshot current state",
+        command: "kubectl get deployment/${m.app} -o yaml > ${m.app}-before-rollback.yaml".clone(),
+        verify: "Snapshot file exists and names ${current_image}".clone(),
+        timeout_s: 60,
+    })
+    order = order + 1
+    if strategy == "blue-green" {
+        steps.push(RollbackStep {
+            order: order,
+            title: "Stand up previous version alongside",
+            command: "kubectl set image deployment/${m.app}-green app=${previous_image} && kubectl rollout status deployment/${m.app}-green --timeout=300s".clone(),
+            verify: "Green deployment is fully available before any traffic moves",
+            timeout_s: 300,
+        })
+        order = order + 1
+        steps.push(RollbackStep {
+            order: order,
+            title: "Health-gate the previous version",
+            command: "curl --fail --silent --max-time 10 ${health_url}".clone(),
+            verify: "Health endpoint returns success on the previous version",
+            timeout_s: 120,
+        })
+        order = order + 1
+        steps.push(RollbackStep {
+            order: order,
+            title: "Switch traffic",
+            command: "kubectl patch service/${m.app} -p '{\"spec\":{\"selector\":{\"version\":\"green\"}}}'".clone(),
+            verify: "Service selector points at the previous version",
+            timeout_s: 60,
+        })
+        order = order + 1
+    } else if strategy == "canary" {
+        steps.push(RollbackStep {
+            order: order,
+            title: "Start rolling rollback",
+            command: "kubectl set image deployment/${m.app} app=${previous_image} && kubectl rollout status deployment/${m.app} --timeout=300s".clone(),
+            verify: "First rolled-back pods pass the healthcheck; pause the rollout if they do not",
+            timeout_s: 300,
+        })
+        order = order + 1
+        steps.push(RollbackStep {
+            order: order,
+            title: "Health-gate and watch errors",
+            command: "curl --fail --silent --max-time 10 ${health_url}".clone(),
+            verify: "Health endpoint succeeds and error rate is back to baseline",
+            timeout_s: 600,
+        })
+        order = order + 1
+        steps.push(RollbackStep {
+            order: order,
+            title: "Complete the rollback",
+            command: "kubectl rollout status deployment/${m.app} --timeout=300s".clone(),
+            verify: "All ${m.replicas} replicas run ${previous_image}".clone(),
+            timeout_s: 300,
+        })
+        order = order + 1
+    } else {
+        steps.push(RollbackStep {
+            order: order,
+            title: "Recreate with previous image",
+            command: "kubectl set image deployment/${m.app} app=${previous_image} && kubectl rollout status deployment/${m.app} --timeout=300s".clone(),
+            verify: "Deployment is available on the previous image",
+            timeout_s: 300,
+        })
+        order = order + 1
+        steps.push(RollbackStep {
+            order: order,
+            title: "Health-gate the previous version",
+            command: "curl --fail --silent --max-time 10 ${health_url}".clone(),
+            verify: "Health endpoint returns success on the previous version",
+            timeout_s: 120,
+        })
+        order = order + 1
+    }
+    steps.push(RollbackStep {
+        order: order,
+        title: "Unfreeze and record",
+        command: "kubectl annotate deployment/${m.app} bloodstack.dev/deploy-freeze- && kubectl annotate deployment/${m.app} bloodstack.dev/rolled-back-from=${current_image} --overwrite".clone(),
+        verify: "Freeze removed and the rollback is recorded on the deployment",
+        timeout_s: 60,
+    })
+    .Ok(RollbackPlan {
+        app: m.app.clone(),
+        from_image: current_image.clone(),
+        to_image: previous_image.clone(),
+        strategy: strategy.clone(),
+        health_url: health_url,
+        steps: steps,
+    })
+}
+
+pub fn render_rollback_plan(plan: RollbackPlan) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Rollback plan: ${plan.app} (${plan.strategy})\n\n")
+    out.push_str("- From: `${plan.from_image}`\n")
+    out.push_str("- To: `${plan.to_image}`\n")
+    out.push_str("- Health gate: ${plan.health_url}\n\n")
+    for step in plan.steps {
+        out.push_str("${step.order}. **${step.title}** (timeout ${step.timeout_s}s)\n")
+        out.push_str("   ```bash\n   ${step.command}\n   ```\n")
+        out.push_str("   Verify: ${step.verify}\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ---------- manifest JSON ----------
+//
+// Strict, small JSON reader for manifests: duplicate keys, unknown
+// fields, wrong types, negative or fractional numbers for integer
+// fields, and trailing content are all errors, never silent defaults.
+
+enum Json {
+    Null
+    Bool(bool)
+    Num(u64)
+    Text(str)
+    Arr(Vec<Json>)
+    Obj(Vec<(str, Json)>)
+}
+
+struct JsonParser {
+    src: str
+    pos: u64
+    error: str
+}
+
+fn JsonParser.skip_ws(mut p: JsonParser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 { p.pos = p.pos + 1 } else { break }
+    }
+}
+
+fn JsonParser.peek(p: JsonParser) -> u8 {
+    if p.pos >= p.src.len() { 0 } else { p.src.byte(p.pos) }
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+fn JsonParser.hex4(mut p: JsonParser) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        if p.pos >= p.src.len() { p.error = "truncated \\u escape"; return 0 }
+        let b = p.src.byte(p.pos)
+        let digit = if is_digit(b) { (b - 48).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else { p.error = "invalid \\u escape"; return 0 }
+        value = value * 16 + digit
+        p.pos = p.pos + 1
+        i = i + 1
+    }
+    value
+}
+
+fn JsonParser.parse_string(mut p: JsonParser) -> str {
+    // Caller has checked the opening quote.
+    p.pos = p.pos + 1
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.src.len() { p.error = "unterminated string"; break }
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        } else if b == 92 {
+            p.pos = p.pos + 1
+            if p.pos >= p.src.len() { p.error = "unterminated escape"; break }
+            let esc = p.src.byte(p.pos)
+            p.pos = p.pos + 1
+            if esc == 34 { buf.push_byte(34) }
+            else if esc == 92 { buf.push_byte(92) }
+            else if esc == 47 { buf.push_byte(47) }
+            else if esc == 98 { buf.push_byte(8) }
+            else if esc == 102 { buf.push_byte(12) }
+            else if esc == 110 { buf.push_byte(10) }
+            else if esc == 114 { buf.push_byte(13) }
+            else if esc == 116 { buf.push_byte(9) }
+            else if esc == 117 {
+                let cp = p.hex4()
+                if !p.error.is_empty() { break }
+                if cp >= 55296 && cp <= 56319 {
+                    // High surrogate: a low surrogate must follow.
+                    if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 117 {
+                        p.pos = p.pos + 2
+                        let low = p.hex4()
+                        if !p.error.is_empty() { break }
+                        if low < 56320 || low > 57343 {
+                            p.error = "invalid surrogate pair"
+                            break
+                        }
+                        push_utf8(mut buf, 65536 + (cp - 55296) * 1024 + (low - 56320))
+                    } else {
+                        p.error = "unpaired surrogate"
+                        break
+                    }
+                } else if cp >= 56320 && cp <= 57343 {
+                    p.error = "unpaired surrogate"
+                    break
+                } else {
+                    push_utf8(mut buf, cp)
+                }
+            } else {
+                p.error = "invalid escape"
+                break
+            }
+        } else if b < 32 {
+            p.error = "control character in string"
+            break
+        } else {
+            buf.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+fn JsonParser.parse_value(mut p: JsonParser, depth: u64) -> Json {
+    if depth > 32 { p.error = "json nested too deeply"; return .Null }
+    p.skip_ws()
+    let b = p.peek()
+    if b == 123 {
+        p.pos = p.pos + 1
+        let fields = Vec.new<(str, Json)>()
+        p.skip_ws()
+        if p.peek() == 125 { p.pos = p.pos + 1; return .Obj(fields) }
+        loop {
+            p.skip_ws()
+            if p.peek() != 34 { p.error = "object key must be a string"; return .Null }
+            let key = p.parse_string()
+            if !p.error.is_empty() { return .Null }
+            for pair in fields {
+                if pair.0 == key { p.error = "duplicate key: ${key}".clone(); return .Null }
+            }
+            p.skip_ws()
+            if p.peek() != 58 { p.error = "expected : after object key"; return .Null }
+            p.pos = p.pos + 1
+            let value = p.parse_value(depth + 1)
+            if !p.error.is_empty() { return .Null }
+            fields.push((key, value))
+            p.skip_ws()
+            if p.peek() == 44 { p.pos = p.pos + 1 }
+            else if p.peek() == 125 { p.pos = p.pos + 1; break }
+            else { p.error = "expected , or } in object"; return .Null }
+        }
+        .Obj(fields)
+    } else if b == 91 {
+        p.pos = p.pos + 1
+        let items = Vec.new<Json>()
+        p.skip_ws()
+        if p.peek() == 93 { p.pos = p.pos + 1; return .Arr(items) }
+        loop {
+            let value = p.parse_value(depth + 1)
+            if !p.error.is_empty() { return .Null }
+            items.push(value)
+            if items.len() > 1024 { p.error = "array too large"; return .Null }
+            p.skip_ws()
+            if p.peek() == 44 { p.pos = p.pos + 1 }
+            else if p.peek() == 93 { p.pos = p.pos + 1; break }
+            else { p.error = "expected , or ] in array"; return .Null }
+        }
+        .Arr(items)
+    } else if b == 34 {
+        .Text(p.parse_string())
+    } else if is_digit(b) {
+        let value: u64 = 0
+        loop {
+            if p.pos >= p.src.len() || !is_digit(p.src.byte(p.pos)) { break }
+            value = value * 10 + (p.src.byte(p.pos) - 48).to_u64()
+            if value > 1000000000000 { p.error = "number too large"; return .Null }
+            p.pos = p.pos + 1
+        }
+        let next = p.peek()
+        if next == 46 || next == 101 || next == 69 {
+            p.error = "manifest numbers must be integers"
+            return .Null
+        }
+        .Num(value)
+    } else if p.src[p.pos..p.src.len()].starts_with("true") {
+        p.pos = p.pos + 4
+        .Bool(true)
+    } else if p.src[p.pos..p.src.len()].starts_with("false") {
+        p.pos = p.pos + 5
+        .Bool(false)
+    } else if p.src[p.pos..p.src.len()].starts_with("null") {
+        p.pos = p.pos + 4
+        .Null
+    } else {
+        p.error = "unexpected character in json"
+        .Null
+    }
+}
+
+fn json_field(fields: Vec<(str, Json)>, key: str) -> Option<Json> {
+    for pair in fields {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+fn field_text(fields: Vec<(str, Json)>, key: str, fallback: str) -> Result<str, str> {
+    let found = json_field(fields, key)
+    if found is .None { return .Ok(fallback.clone()) }
+    match found ?? .Null {
+        .Text(v) => .Ok(v.clone()),
+        _ => .Err("field must be a string: ${key}"),
+    }
+}
+
+fn field_num(fields: Vec<(str, Json)>, key: str, fallback: u64) -> Result<u64, str> {
+    let found = json_field(fields, key)
+    if found is .None { return .Ok(fallback) }
+    match found ?? .Null {
+        .Num(v) => .Ok(v),
+        _ => .Err("field must be a non-negative integer: ${key}"),
+    }
+}
+
+fn field_text_array(fields: Vec<(str, Json)>, key: str) -> Result<Vec<str>, str> {
+    let found = json_field(fields, key)
+    if found is .None { return .Ok(Vec.new<str>()) }
+    match found ?? .Null {
+        .Arr(items) => {
+            let out = Vec.new<str>()
+            for item in items {
+                match item {
+                    .Text(v) => out.push(v.clone()),
+                    _ => return .Err("field must be an array of strings: ${key}"),
+                }
+            }
+            .Ok(out)
+        },
+        _ => .Err("field must be an array of strings: ${key}"),
+    }
+}
+
+fn field_text_map(fields: Vec<(str, Json)>, key: str) -> Result<Map<str, str>, str> {
+    let found = json_field(fields, key)
+    if found is .None { return .Ok(Map.new<str, str>()) }
+    match found ?? .Null {
+        .Obj(pairs) => {
+            let out = Map.new<str, str>()
+            for pair in pairs {
+                match pair.1 {
+                    .Text(v) => out.insert(pair.0.clone(), v.clone()),
+                    _ => return .Err("field must be an object of strings: ${key}"),
+                }
+            }
+            .Ok(out)
+        },
+        _ => .Err("field must be an object of strings: ${key}"),
+    }
+}
+
+fn unwrap_text(r: Result<str, str>, mut error: str) -> str {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(msg) => { if error.is_empty() { error = msg.clone() }; "" },
+    }
+}
+
+fn unwrap_num(r: Result<u64, str>, mut error: str) -> u64 {
+    match r {
+        .Ok(v) => v,
+        .Err(msg) => { if error.is_empty() { error = msg.clone() }; 0 },
+    }
+}
+
+fn unwrap_array(r: Result<Vec<str>, str>, mut error: str) -> Vec<str> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(msg) => { if error.is_empty() { error = msg.clone() }; Vec.new<str>() },
+    }
+}
+
+fn unwrap_map(r: Result<Map<str, str>, str>, mut error: str) -> Map<str, str> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(msg) => { if error.is_empty() { error = msg.clone() }; Map.new<str, str>() },
+    }
+}
+
+pub fn parse_manifest_json(json: str) -> Result<Manifest, str> {
+    if json.is_empty() { return .Err("manifest json is empty") }
+    if json.len() > 262144 { return .Err("manifest json is too large") }
+    let p = JsonParser { src: json.clone(), pos: 0, error: "" }
+    let root = p.parse_value(0)
+    if !p.error.is_empty() { return .Err(p.error.clone()) }
+    p.skip_ws()
+    if p.pos != p.src.len() { return .Err("trailing content after manifest json") }
+    let fields = match root {
+        .Obj(pairs) => pairs,
+        _ => return .Err("manifest json root must be an object"),
+    }
+    let known = Vec.new<str>()
+    for k in ["app", "image", "base_image", "binary_source", "binary_path", "extra_copies", "port", "replicas", "cpu_millicores", "memory_mib", "env", "secret_refs", "domain", "preview_ttl_hours", "health", "user", "workdir", "entrypoint", "cmd", "labels", "diff_ids", "architecture", "os", "created", "revision", "source", "version"] {
+        known.push(k.clone())
+    }
+    for pair in fields {
+        if !known.contains(pair.0) { return .Err("unknown manifest field: ${pair.0}") }
+    }
+    let error = ""
+    let app = unwrap_text(field_text(fields, "app", ""), mut error)
+    let image = unwrap_text(field_text(fields, "image", ""), mut error)
+    if !error.is_empty() { return .Err(error.clone()) }
+    if app.is_empty() { return .Err("manifest field is required: app") }
+    if image.is_empty() { return .Err("manifest field is required: image") }
+    let m = Manifest.new(app, image)
+    m.base_image = unwrap_text(field_text(fields, "base_image", m.base_image), mut error)
+    m.binary_source = unwrap_text(field_text(fields, "binary_source", m.binary_source), mut error)
+    m.binary_path = unwrap_text(field_text(fields, "binary_path", m.binary_path), mut error)
+    m.extra_copies = unwrap_array(field_text_array(fields, "extra_copies"), mut error)
+    m.port = unwrap_num(field_num(fields, "port", m.port), mut error)
+    m.replicas = unwrap_num(field_num(fields, "replicas", m.replicas), mut error)
+    m.cpu_millicores = unwrap_num(field_num(fields, "cpu_millicores", m.cpu_millicores), mut error)
+    m.memory_mib = unwrap_num(field_num(fields, "memory_mib", m.memory_mib), mut error)
+    m.env = unwrap_map(field_text_map(fields, "env"), mut error)
+    m.secret_refs = unwrap_array(field_text_array(fields, "secret_refs"), mut error)
+    m.domain = unwrap_text(field_text(fields, "domain", m.domain), mut error)
+    m.preview_ttl_hours = unwrap_num(field_num(fields, "preview_ttl_hours", m.preview_ttl_hours), mut error)
+    m.user = unwrap_text(field_text(fields, "user", m.user), mut error)
+    m.workdir = unwrap_text(field_text(fields, "workdir", m.workdir), mut error)
+    let entry = unwrap_array(field_text_array(fields, "entrypoint"), mut error)
+    if !entry.is_empty() { m.entrypoint = entry }
+    m.cmd = unwrap_array(field_text_array(fields, "cmd"), mut error)
+    m.labels = unwrap_map(field_text_map(fields, "labels"), mut error)
+    m.diff_ids = unwrap_array(field_text_array(fields, "diff_ids"), mut error)
+    m.architecture = unwrap_text(field_text(fields, "architecture", m.architecture), mut error)
+    m.os = unwrap_text(field_text(fields, "os", m.os), mut error)
+    m.created = unwrap_text(field_text(fields, "created", m.created), mut error)
+    m.revision = unwrap_text(field_text(fields, "revision", m.revision), mut error)
+    m.source = unwrap_text(field_text(fields, "source", m.source), mut error)
+    m.version = unwrap_text(field_text(fields, "version", m.version), mut error)
+
+    let health_found = json_field(fields, "health")
+    if health_found is .Some(_) {
+        match health_found ?? .Null {
+            .Obj(hf) => {
+                let hknown = Vec.new<str>()
+                for k in ["path", "port", "interval_s", "timeout_s", "start_period_s", "retries", "command"] {
+                    hknown.push(k.clone())
+                }
+                for pair in hf {
+                    if !hknown.contains(pair.0) { return .Err("unknown health field: ${pair.0}") }
+                }
+                m.health.path = unwrap_text(field_text(hf, "path", m.health.path), mut error)
+                m.health.port = unwrap_num(field_num(hf, "port", m.health.port), mut error)
+                m.health.interval_s = unwrap_num(field_num(hf, "interval_s", m.health.interval_s), mut error)
+                m.health.timeout_s = unwrap_num(field_num(hf, "timeout_s", m.health.timeout_s), mut error)
+                m.health.start_period_s = unwrap_num(field_num(hf, "start_period_s", m.health.start_period_s), mut error)
+                m.health.retries = unwrap_num(field_num(hf, "retries", m.health.retries), mut error)
+                let command = unwrap_array(field_text_array(hf, "command"), mut error)
+                if !command.is_empty() {
+                    m.health.command = command
+                    if json_field(hf, "path") is .None { m.health.path = "" }
+                }
+            },
+            _ => return .Err("field must be an object: health"),
+        }
+    }
+    if !error.is_empty() { return .Err(error.clone()) }
+    .Ok(m)
+}
+
+fn map_json(m: Map<str, str>) -> str {
+    let parts = Vec.new<str>()
+    for k in sorted_keys(m) {
+        parts.push("${json_str(k)}: ${json_str(m.lookup(k) ?? "")}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+pub fn manifest_to_json(m: Manifest) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  \"app\": ${json_str(m.app)},\n")
+    out.push_str("  \"image\": ${json_str(m.image)},\n")
+    out.push_str("  \"base_image\": ${json_str(m.base_image)},\n")
+    out.push_str("  \"binary_source\": ${json_str(m.binary_source)},\n")
+    out.push_str("  \"binary_path\": ${json_str(m.binary_path)},\n")
+    out.push_str("  \"extra_copies\": ${json_str_array(m.extra_copies)},\n")
+    out.push_str("  \"port\": ${m.port},\n")
+    out.push_str("  \"replicas\": ${m.replicas},\n")
+    out.push_str("  \"cpu_millicores\": ${m.cpu_millicores},\n")
+    out.push_str("  \"memory_mib\": ${m.memory_mib},\n")
+    out.push_str("  \"env\": ${map_json(m.env)},\n")
+    out.push_str("  \"secret_refs\": ${json_str_array(m.secret_refs)},\n")
+    out.push_str("  \"domain\": ${json_str(m.domain)},\n")
+    out.push_str("  \"preview_ttl_hours\": ${m.preview_ttl_hours},\n")
+    out.push_str("  \"health\": {\"path\": ${json_str(m.health.path)}, \"port\": ${m.health.port}, \"interval_s\": ${m.health.interval_s}, \"timeout_s\": ${m.health.timeout_s}, \"start_period_s\": ${m.health.start_period_s}, \"retries\": ${m.health.retries}, \"command\": ${json_str_array(m.health.command)}},\n")
+    out.push_str("  \"user\": ${json_str(m.user)},\n")
+    out.push_str("  \"workdir\": ${json_str(m.workdir)},\n")
+    out.push_str("  \"entrypoint\": ${json_str_array(m.entrypoint)},\n")
+    out.push_str("  \"cmd\": ${json_str_array(m.cmd)},\n")
+    out.push_str("  \"labels\": ${map_json(m.labels)},\n")
+    out.push_str("  \"diff_ids\": ${json_str_array(m.diff_ids)},\n")
+    out.push_str("  \"architecture\": ${json_str(m.architecture)},\n")
+    out.push_str("  \"os\": ${json_str(m.os)},\n")
+    out.push_str("  \"created\": ${json_str(m.created)},\n")
+    out.push_str("  \"revision\": ${json_str(m.revision)},\n")
+    out.push_str("  \"source\": ${json_str(m.source)},\n")
+    out.push_str("  \"version\": ${json_str(m.version)}\n")
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}

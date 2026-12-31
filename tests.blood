@@ -1,0 +1,435 @@
+namespace bloodstack_deploy
+
+fn digest_a() -> str { "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+fn digest_b() -> str { "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+
+fn sample() -> Manifest {
+    let m = Manifest.new("shop-api", "registry.example.com/shop-api@${digest_a()}")
+    m.domain = "shop.example.com"
+    m.replicas = 2
+    m.version = "1.4.2"
+    m.revision = "0123456789abcdef"
+    m.source = "https://github.com/example/shop-api"
+    m.created = "2026-12-31T00:00:00Z"
+    m.env.insert("APP_ENV", "production")
+    m.secret_refs.push("shop-api-db:password")
+    m.diff_ids.push(digest_a())
+    m
+}
+
+fn codes(issues: Vec<Issue>) -> str {
+    let parts = Vec.new<str>()
+    for i in issues { parts.push(i.code.clone()) }
+    std.text.join(parts, ",")
+}
+
+fn ok_text(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(m) => "ERR: ${m}" }
+}
+
+test "slugify normalizes branch names" {
+    assert slugify("feat/User Profile!") == "feat-user-profile"
+    assert slugify("--Fix__Bug--") == "fix-bug"
+    assert slugify("release/1.4.2") == "release-1-4-2"
+    assert slugify("!!!") == ""
+    assert slugify("already-fine-2") == "already-fine-2"
+}
+
+test "short hash is deterministic and distinct" {
+    assert short_hash("shop-api") == short_hash("shop-api")
+    assert short_hash("shop-api") != short_hash("shop-apj")
+    assert short_hash("").len() == 8
+}
+
+test "preview env naming with pr and domain" {
+    let p = match preview_env("shop-api", "feat/User Profile!", 42, "preview.example.com") {
+        .Ok(v) => v,
+        .Err(m) => { assert false; Preview { app: m.clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
+    }
+    assert p.env_name == "preview-shop-api-pr-42-feat-user-profile"
+    assert p.namespace_name == p.env_name
+    assert p.hostname == "preview-shop-api-pr-42-feat-user-profile.preview.example.com"
+    assert p.url == "https://${p.hostname}"
+    assert p.image_tag.starts_with("preview-shop-api-pr-42-feat-user-profile-")
+    assert is_dns_label(p.env_name)
+}
+
+test "preview env without domain or pr" {
+    let p = match preview_env("api", "main", 0, "") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Preview { app: "".clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
+    }
+    assert p.env_name == "preview-api-main"
+    assert p.hostname == ""
+    assert p.url == ""
+}
+
+test "preview env rejects unusable input" {
+    assert preview_env("!!!", "main", 0, "") is .Err(_)
+    assert preview_env("api", "!!!", 0, "") is .Err(_)
+    assert preview_env("api", "main", 0, "not a host") is .Err(_)
+    assert preview_env("api", "", 7, "") is .Ok(_)
+}
+
+test "long preview names truncate with distinct hashes" {
+    let a = match preview_env("shop-api", "feature/a-very-long-branch-name-that-keeps-going-and-going-one", 0, "preview.example.com") {
+        .Ok(v) => v, .Err(_) => { assert false; Preview { app: "".clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
+    }
+    let b = match preview_env("shop-api", "feature/a-very-long-branch-name-that-keeps-going-and-going-two", 0, "preview.example.com") {
+        .Ok(v) => v, .Err(_) => { assert false; Preview { app: "".clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
+    }
+    assert a.env_name.len() <= 63
+    assert is_dns_label(a.env_name)
+    assert a.env_name != b.env_name
+    assert a.image_tag != b.image_tag
+}
+
+test "image tag for branch and commit" {
+    assert ok_text(image_tag_for("feat/Login", "0123456789ABCDEF")) == "feat-login-0123456789ab"
+    assert image_tag_for("feat/x", "abc") is .Err(_)
+    assert image_tag_for("feat/x", "zzzzzzz") is .Err(_)
+    assert image_tag_for("!!!", "0123456") is .Err(_)
+}
+
+test "preview expiry" {
+    assert !is_preview_expired(1000, 1, 1000 + 3599)
+    assert is_preview_expired(1000, 1, 1000 + 3600)
+    assert !is_preview_expired(1000, 0, 999999999)
+}
+
+test "dns label and hostname checks" {
+    assert is_dns_label("shop-api-2")
+    assert !is_dns_label("-shop")
+    assert !is_dns_label("Shop")
+    assert !is_dns_label("")
+    assert is_hostname("preview.example.com")
+    assert !is_hostname("example")
+    assert !is_hostname("a..b.com")
+    assert !is_hostname("192.168.0.1")
+    assert !is_hostname("-bad.example.com")
+}
+
+test "env name checks" {
+    assert is_env_name("APP_ENV")
+    assert is_env_name("_private1")
+    assert !is_env_name("1BAD")
+    assert !is_env_name("HAS-DASH")
+    assert !is_env_name("")
+}
+
+test "image reference validation" {
+    assert is_image_ref("debian:bookworm-slim")
+    assert is_image_ref("registry.example.com:5000/team/app:v1.2.3")
+    assert is_image_ref("localhost:5000/app")
+    assert is_image_ref("ghcr.io/example/app@${digest_a()}")
+    assert is_image_ref("app")
+    assert !is_image_ref("Team/App:v1")
+    assert !is_image_ref("app@sha256:xyz")
+    assert !is_image_ref("app:bad tag")
+    assert !is_image_ref("-app:v1")
+    assert !is_image_ref("")
+    assert !is_image_ref("registry.example.com:99999/app")
+}
+
+test "image tag and digest extraction" {
+    assert image_tag("registry.example.com:5000/app:v2") == "v2"
+    assert image_tag("registry.example.com:5000/app") == ""
+    assert image_tag("app") == ""
+    assert image_digest("app:v1@${digest_a()}") == digest_a()
+    assert is_pinned_image("app@${digest_a()}")
+    assert !is_pinned_image("app:v1")
+    assert is_digest(digest_a())
+    assert !is_digest("sha256:AAAA")
+}
+
+test "healthcheck validation" {
+    assert validate_healthcheck(Healthcheck.http("/healthz", 0)).is_empty()
+    let cmd = Vec.new<str>()
+    cmd.push("/usr/local/bin/app")
+    cmd.push("--healthcheck")
+    assert validate_healthcheck(Healthcheck.exec(cmd)).is_empty()
+    assert codes(validate_healthcheck(Healthcheck.http("healthz", 0))).contains("health.path")
+    let both = Healthcheck.http("/healthz", 0)
+    both.command.push("/bin/true")
+    assert codes(validate_healthcheck(both)).contains("health.ambiguous")
+    let bad = Healthcheck.http("/healthz", 70000)
+    bad.interval_s = 0
+    bad.retries = 0
+    let found = codes(validate_healthcheck(bad))
+    assert found.contains("health.port")
+    assert found.contains("health.interval")
+    assert found.contains("health.retries")
+}
+
+test "healthcheck renderings" {
+    let h = Healthcheck.http("/ready", 0)
+    let df = ok_text(dockerfile_healthcheck(h, "/usr/local/bin/app", 8080))
+    assert df == "HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD [\"/usr/local/bin/app\", \"--healthcheck\", \"http://127.0.0.1:8080/ready\"]"
+    let compose = ok_text(compose_healthcheck(h, "/usr/local/bin/app", 8080))
+    assert compose.contains("healthcheck:")
+    assert compose.contains("retries: 3")
+    let probes = ok_text(k8s_probes(h, "/usr/local/bin/app", 8080))
+    assert probes.contains("livenessProbe:")
+    assert probes.contains("readinessProbe:")
+    assert probes.contains("path: /ready")
+    assert probes.contains("port: 8080")
+    assert dockerfile_healthcheck(Healthcheck.http("nope", 0), "/app", 80) is .Err(_)
+}
+
+test "exec healthcheck probes use command" {
+    let cmd = Vec.new<str>()
+    cmd.push("/bin/check")
+    let probes = ok_text(k8s_probes(Healthcheck.exec(cmd), "/app", 8080))
+    assert probes.contains("exec:")
+    assert probes.contains("\"/bin/check\"")
+}
+
+test "dockerfile generation" {
+    let text = ok_text(dockerfile(sample()))
+    assert text.starts_with("# syntax=docker/dockerfile:1")
+    assert text.contains("FROM debian:bookworm-slim")
+    assert text.contains("COPY app /usr/local/bin/app")
+    assert text.contains("ENV APP_ENV=\"production\"")
+    assert text.contains("LABEL org.opencontainers.image.title=\"shop-api\"")
+    assert text.contains("LABEL org.opencontainers.image.version=\"1.4.2\"")
+    assert text.contains("USER 10001:10001")
+    assert text.contains("EXPOSE 8080")
+    assert text.contains("HEALTHCHECK --interval=30s")
+    assert text.contains("ENTRYPOINT [\"/usr/local/bin/app\"]")
+}
+
+test "dockerfile escapes env and rejects injection" {
+    let m = sample()
+    m.env.insert("GREETING", "say \"hi\" $$HOME")
+    let text = ok_text(dockerfile(m))
+    assert text.contains("ENV GREETING=\"say \\\"hi\\\" \\$$HOME\"")
+    let evil = sample()
+    evil.env.insert("X", "ok\nRUN rm -rf /")
+    assert dockerfile(evil) is .Err(_)
+    let bad_name = sample()
+    bad_name.env.insert("bad-name", "x")
+    assert dockerfile(bad_name) is .Err(_)
+    let bad_base = sample()
+    bad_base.base_image = "Not An Image"
+    assert dockerfile(bad_base) is .Err(_)
+}
+
+test "dockerfile extra copies and cmd" {
+    let m = sample()
+    m.extra_copies.push("assets:/app/assets")
+    m.cmd.push("serve")
+    let text = ok_text(dockerfile(m))
+    assert text.contains("COPY assets /app/assets")
+    assert text.contains("CMD [\"serve\"]")
+    let bad = sample()
+    bad.extra_copies.push("assets:relative/path")
+    assert dockerfile(bad) is .Err(_)
+}
+
+test "dockerignore covers secrets and vcs" {
+    let text = dockerignore()
+    assert text.contains(".git")
+    assert text.contains(".env")
+    assert text.contains("!.env.example")
+}
+
+test "oci labels and annotations" {
+    let labels = oci_labels(sample())
+    assert (labels.lookup("org.opencontainers.image.title") ?? "") == "shop-api"
+    assert (labels.lookup("org.opencontainers.image.revision") ?? "") == "0123456789abcdef"
+    assert (oci_annotations(sample()).lookup("org.opencontainers.image.source") ?? "") == "https://github.com/example/shop-api"
+}
+
+test "oci config json" {
+    let text = ok_text(oci_config_json(sample()))
+    assert text.contains("\"architecture\": \"amd64\"")
+    assert text.contains("\"os\": \"linux\"")
+    assert text.contains("\"8080/tcp\": {}")
+    assert text.contains("\"Env\": [\"APP_ENV=production\"]")
+    assert text.contains("\"Entrypoint\": [\"/usr/local/bin/app\"]")
+    assert text.contains("\"Interval\": 30000000000")
+    assert text.contains("\"diff_ids\": [\"${digest_a()}\"]")
+    assert text.contains("\"type\": \"layers\"")
+    let bad = sample()
+    bad.diff_ids.push("sha256:nope")
+    assert oci_config_json(bad) is .Err(_)
+}
+
+test "json escape" {
+    assert json_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
+    assert json_escape("plain") == "plain"
+}
+
+test "valid production manifest passes" {
+    let issues = validate_manifest(sample(), true)
+    assert issues.is_empty()
+    assert !has_errors(issues)
+}
+
+test "production requires pinned non-root image" {
+    let m = sample()
+    m.image = "registry.example.com/shop-api:latest"
+    m.user = "root"
+    let found = codes(validate_manifest(m, true))
+    assert found.contains("image.unpinned")
+    assert found.contains("image.latest")
+    assert found.contains("user.root")
+    assert has_errors(validate_manifest(m, true))
+    // Preview relaxes pinning and root to warnings, latest included.
+    let preview_issues = validate_manifest(m, false)
+    assert !has_errors(preview_issues)
+    assert codes(preview_issues).contains("image.latest")
+}
+
+test "manifest range and shape errors" {
+    let m = sample()
+    m.app = "Bad App"
+    m.port = 0
+    m.replicas = 0
+    m.cpu_millicores = 10
+    m.memory_mib = 8
+    m.domain = "not a host"
+    m.preview_ttl_hours = 10000
+    m.architecture = "sparc"
+    let found = codes(validate_manifest(m, false))
+    assert found.contains("app.name")
+    assert found.contains("port.range")
+    assert found.contains("replicas.range")
+    assert found.contains("cpu.range")
+    assert found.contains("memory.range")
+    assert found.contains("domain.hostname")
+    assert found.contains("preview.ttl")
+    assert found.contains("arch.unknown")
+}
+
+test "secret literals are refused, refs are checked" {
+    let m = sample()
+    m.env.insert("DATABASE_PASSWORD", "hunter2")
+    m.secret_refs.push("shop-api-db:password")
+    m.secret_refs.push("Bad Name")
+    let found = codes(validate_manifest(m, true))
+    assert found.contains("env.secret_literal")
+    assert found.contains("secret.duplicate")
+    assert found.contains("secret.ref")
+}
+
+test "manifest warnings" {
+    let m = sample()
+    m.replicas = 1
+    m.port = 80
+    m.health.port = 9090
+    m.preview_ttl_hours = 0
+    let prod = codes(validate_manifest(m, true))
+    assert prod.contains("replicas.single")
+    assert prod.contains("port.privileged")
+    assert prod.contains("health.port_mismatch")
+    assert codes(validate_manifest(m, false)).contains("preview.ttl")
+    assert format_issues(validate_manifest(m, true)).contains("[replicas.single]")
+}
+
+test "rollback plan canary steps" {
+    let plan = match rollback_plan(sample(), "registry.example.com/shop-api@${digest_a()}", "registry.example.com/shop-api@${digest_b()}", "canary") {
+        .Ok(v) => v,
+        .Err(msg) => { assert false; RollbackPlan { app: msg.clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    assert plan.steps.len() == 6
+    assert plan.steps[0].title == "Freeze deploys"
+    assert plan.steps[5].title == "Unfreeze and record"
+    assert plan.health_url == "https://shop.example.com/healthz"
+    let text = render_rollback_plan(plan)
+    assert text.contains("# Rollback plan: shop-api (canary)")
+    assert text.contains(digest_b())
+    assert text.contains("Verify:")
+}
+
+test "rollback strategies differ" {
+    let bg = match rollback_plan(sample(), "app@${digest_a()}", "app@${digest_b()}", "blue-green") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    assert render_rollback_plan(bg).contains("Switch traffic")
+    let rc = match rollback_plan(sample(), "app@${digest_a()}", "app@${digest_b()}", "recreate") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    assert render_rollback_plan(rc).contains("Recreate with previous image")
+}
+
+test "rollback refuses unsafe targets" {
+    assert rollback_plan(sample(), "app@${digest_a()}", "app:v1", "canary") is .Err(_)
+    assert rollback_plan(sample(), "app@${digest_a()}", "app@${digest_a()}", "canary") is .Err(_)
+    assert rollback_plan(sample(), "app@${digest_a()}", "app@${digest_b()}", "yolo") is .Err(_)
+    assert rollback_plan(sample(), "not an image", "app@${digest_b()}", "canary") is .Err(_)
+}
+
+test "manifest json round trip" {
+    let m = sample()
+    m.env.insert("GREETING", "hi \"there\"")
+    let text = manifest_to_json(m)
+    let back = match parse_manifest_json(text) {
+        .Ok(v) => v,
+        .Err(msg) => { assert false; Manifest.new(msg, "app:v1") },
+    }
+    assert back.app == "shop-api"
+    assert back.image == m.image
+    assert back.port == 8080
+    assert back.replicas == 2
+    assert (back.env.lookup("GREETING") ?? "") == "hi \"there\""
+    assert back.secret_refs.len() == 1
+    assert back.health.path == "/healthz"
+    assert back.diff_ids.len() == 1
+    assert validate_manifest(back, true).is_empty()
+}
+
+test "manifest json defaults and health object" {
+    let m = match parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"health\": {\"command\": [\"/bin/check\", \"--deep\"]}}") {
+        .Ok(v) => v,
+        .Err(msg) => { assert false; Manifest.new(msg, "app:v1") },
+    }
+    assert m.port == 8080
+    assert m.health.command.len() == 2
+    assert m.health.path == ""
+    assert validate_healthcheck(m.health).is_empty()
+}
+
+test "manifest json is strict" {
+    assert parse_manifest_json("") is .Err(_)
+    assert parse_manifest_json("[1,2]") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\"}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"surprise\": 1}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"app\": \"api2\", \"image\": \"api:v1\"}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"port\": \"8080\"}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"port\": 80.5}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"port\": -1}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\"} extra") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"env\": {\"A\": 1}}") is .Err(_)
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"health\": {\"nope\": 1}}") is .Err(_)
+}
+
+test "manifest json unicode escapes" {
+    let m = match parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"env\": {\"GREETING\": \"caf\\u00e9 \\ud83d\\ude00\"}}") {
+        .Ok(v) => v,
+        .Err(msg) => { assert false; Manifest.new(msg, "app:v1") },
+    }
+    assert (m.env.lookup("GREETING") ?? "") == "café 😀"
+    assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"env\": {\"X\": \"\\ud83d\"}}") is .Err(_)
+}
+
+fn example_manifest_text() -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.Fs.read_text("examples/manifest.json")?
+}
+
+test "shipped example manifest parses and validates" {
+    provide { std.sys.Host } {
+    let text = example_manifest_text()?
+    let m = match parse_manifest_json(text) {
+        .Ok(v) => v,
+        .Err(msg) => { assert false; Manifest.new(msg, "app:v1") },
+    }
+    assert m.app == "shop-api"
+    assert validate_manifest(m, true).is_empty()
+    assert dockerfile(m) is .Ok(_)
+    assert oci_config_json(m) is .Ok(_)
+    }
+}
