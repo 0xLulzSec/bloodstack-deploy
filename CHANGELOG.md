@@ -16,8 +16,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   above-U+10FFFF forms become separators); numeric uid/gid
   above the signed-safe 32-bit range (`4294967295`,
   `4294967296`, ...) are refused instead of truncating to
-  root in a 32-bit `uid_t`; `SHA256SUMS` regenerated and no
-  longer lists `.github/workflows/ci.yml` (see RELEASE-GATE.md).
+  root in a 32-bit `uid_t`; `SHA256SUMS` regenerated over
+  every tracked file including `.github/workflows/ci.yml`
+  (remote workflow content adopted locally before hashing;
+  see RELEASE-GATE.md).
 
 - Differential-probe hardening, fail-closed (breaking for inputs
   that previously slipped through): Dockerfile fields rendered
