@@ -28,6 +28,23 @@ outside the checkout are refused by the toolchain):
 Dep { name: "bloodstack_deploy", source: .Path { path: "vendor/bloodstack-deploy" }, caps: [] }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at your checkout root, declaring both your package and the vendored
+copy (a bare `vendor/bloodstack-deploy` path dependency without it is
+refused by the toolchain):
+
+```blood
+Workspace {
+    members: [".", "vendor/bloodstack-deploy"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, your `package.blood` (with the `Dep` above) sits at the
+checkout root, next to `vendor/bloodstack-deploy/`. If your layout
+differs, adjust the member names and the `Dep` path together so both
+still resolve to workspace members.
+
 Tested with Blood toolchain 0.0.28.
 
 ## Quick start
