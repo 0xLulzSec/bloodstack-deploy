@@ -1,0 +1,52 @@
+namespace bloodstack_deploy
+
+// Demo: name a preview environment, generate its Dockerfile and OCI
+// config, validate the manifest, and print a rollback plan.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let preview = preview_env("shop-api", "feat/User Profile!", 42, "preview.example.com")
+    let p = match preview {
+        .Ok(v) => v,
+        .Err(msg) => {
+            std.sys.Stdio.write_out("preview error: ${msg}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("env: ${p.env_name}\nurl: ${p.url}\ntag: ${p.image_tag}\n\n")?
+
+    let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let previous = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let m = Manifest.new("shop-api", "registry.example.com/shop-api@${digest}")
+    m.domain = p.hostname.clone()
+    m.replicas = 2
+    m.version = "1.4.2"
+    m.revision = "0123456789abcdef"
+    m.source = "https://github.com/example/shop-api"
+    m.created = "2026-12-31T00:00:00Z"
+    m.env.insert("APP_ENV", "preview")
+    m.env.insert("LOG_LEVEL", "info")
+    m.secret_refs.push("shop-api-db:password")
+    m.diff_ids.push(digest.clone())
+
+    let issues = validate_manifest(m, true)
+    std.sys.Stdio.write_out("validation: ${issues.len()} issue(s)\n")?
+    if !issues.is_empty() {
+        std.sys.Stdio.write_out("${format_issues(issues)}\n")?
+    }
+
+    let df = dockerfile(m)
+    match df {
+        .Ok(text) => std.sys.Stdio.write_out("\n${text}\n")?,
+        .Err(msg) => std.sys.Stdio.write_out("dockerfile error: ${msg}\n")?,
+    }
+    let oci = oci_config_json(m)
+    match oci {
+        .Ok(text) => std.sys.Stdio.write_out("${text}\n")?,
+        .Err(msg) => std.sys.Stdio.write_out("oci error: ${msg}\n")?,
+    }
+    let plan = rollback_plan(m, m.image, "registry.example.com/shop-api@${previous}", "canary")
+    match plan {
+        .Ok(v) => std.sys.Stdio.write_out("${render_rollback_plan(v)}")?,
+        .Err(msg) => std.sys.Stdio.write_out("rollback error: ${msg}\n")?,
+    }
+}
