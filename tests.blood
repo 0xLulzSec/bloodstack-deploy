@@ -1113,3 +1113,34 @@ test "negative r3: dockerfile label/env unicode newline and quote injection" {
     ok.env.insert("CITY", "caf${r2_utf8([195, 169])}")
     assert dockerfile(ok) is .Ok(_)
 }
+
+test "negative audit: invalid utf8 escapes do not blind credential scan" {
+    // Surrogate / overlong / out-of-range escapes used to make
+    // cred_sanitize return "" for the whole value, so a token
+    // spliced next to one scanned clean.
+    let tok = r2_tok()
+    for v in ["\\uD800${tok}", "%C0%AF${tok}", "%F4%90%80%80${tok}",
+        "&#55296;${tok}", "${tok}%C0%AF", "%ED%A0%80${tok}",
+        "%E0%80%AF${tok}", "%F0%80%80%AF${tok}"] {
+        let m = sample()
+        m.env.insert("HINT", v.clone())
+        assert dockerfile(m) is .Err(_)
+        assert oci_config_json(m) is .Err(_)
+    }
+}
+
+test "negative audit: uid gid above 32 bit refused" {
+    // 4294967296 truncates to uid 0 in a 32-bit uid_t; 4294967295
+    // is (uid_t)-1. Neither may pass the non-root guard, in
+    // either position, with or without leading zeros.
+    for bad_user in ["4294967296", "4294967295", "0004294967296",
+        "10001:4294967296", "4294967296:10001", "99999999999999999999"] {
+        let m = sample()
+        m.user = bad_user.clone()
+        assert dockerfile(m) is .Err(_)
+        assert oci_config_json(m) is .Err(_)
+    }
+    let ok = sample()
+    ok.user = "65534:65534"
+    assert dockerfile(ok) is .Ok(_)
+}
