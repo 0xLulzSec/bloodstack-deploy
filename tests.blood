@@ -46,9 +46,10 @@ test "preview env naming with pr and domain" {
         .Ok(v) => v,
         .Err(m) => { assert false; Preview { app: m.clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
     }
-    assert p.env_name == "preview-shop-api-pr-42-feat-user-profile"
+    assert p.env_name.starts_with("preview-shop-api-pr-42-feat-user-profile-")
+    assert p.env_name.len() <= 63 && is_dns_label(p.env_name)
     assert p.namespace_name == p.env_name
-    assert p.hostname == "preview-shop-api-pr-42-feat-user-profile.preview.example.com"
+    assert p.hostname == "${p.env_name}.preview.example.com"
     assert p.url == "https://${p.hostname}"
     assert p.image_tag.starts_with("preview-shop-api-pr-42-feat-user-profile-")
     assert is_dns_label(p.env_name)
@@ -59,7 +60,7 @@ test "preview env without domain or pr" {
         .Ok(v) => v,
         .Err(_) => { assert false; Preview { app: "".clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
     }
-    assert p.env_name == "preview-api-main"
+    assert p.env_name.starts_with("preview-api-main-")
     assert p.hostname == ""
     assert p.url == ""
 }
@@ -432,4 +433,132 @@ test "shipped example manifest parses and validates" {
     assert dockerfile(m) is .Ok(_)
     assert oci_config_json(m) is .Ok(_)
     }
+}
+
+// ---------- negative tests: deploy/release hardening ----------
+
+fn preview_of(branch: str) -> Preview {
+    match preview_env("api", branch, 0, "preview.example.com") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Preview { app: "".clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
+    }
+}
+
+test "negative: slug-colliding branches get distinct previews" {
+    let a = preview_of("feat/user")
+    let b = preview_of("feat-user")
+    let c = preview_of("feat_user")
+    let d = preview_of("Feat/User")
+    assert a.env_name != b.env_name && a.env_name != c.env_name && a.env_name != d.env_name
+    assert b.env_name != c.env_name && b.env_name != d.env_name && c.env_name != d.env_name
+    assert a.hostname != b.hostname && a.image_tag != b.image_tag
+    assert a.image_tag != c.image_tag && a.image_tag != d.image_tag
+}
+
+test "negative: preview hostname over 253 and huge ttl" {
+    let label = ""
+    let i: u64 = 0
+    loop {
+        if i >= 63 { break }
+        label.push("a")
+        i = i + 1
+    }
+    let domain = "${label}.${label}.${label}.example.com"
+    assert preview_env("api", "main", 0, domain) is .Err(_)
+    assert !is_preview_expired(1000, 18446744073709551615, 2000)
+    assert !is_preview_expired(2000, 1, 1000)
+}
+
+test "negative: generators refuse root secret and unsafe copies" {
+    let root = sample()
+    root.user = "root:root"
+    assert dockerfile(root) is .Err(_)
+    assert oci_config_json(root) is .Err(_)
+    let zero = sample()
+    zero.user = "00"
+    assert dockerfile(zero) is .Err(_)
+    let secret = sample()
+    secret.env.insert("DATABASE_URL", "postgres://u:p@host/db")
+    assert dockerfile(secret) is .Err(_)
+    assert oci_config_json(secret) is .Err(_)
+    assert codes(validate_manifest(secret, true)).contains("env.secret_literal")
+    let env_copy = sample()
+    env_copy.extra_copies.push(".env:/app/.env")
+    assert dockerfile(env_copy) is .Err(_)
+    let traversal = sample()
+    traversal.extra_copies.push("../secret:/app/secret")
+    assert dockerfile(traversal) is .Err(_)
+    let flag = sample()
+    flag.extra_copies.push("--from=builder:/app/x")
+    assert dockerfile(flag) is .Err(_)
+    let bad_binary = sample()
+    bad_binary.binary_source = ".env"
+    assert dockerfile(bad_binary) is .Err(_)
+    let latest_base = sample()
+    latest_base.base_image = "debian:latest"
+    assert dockerfile(latest_base) is .Err(_)
+    let bad_label = sample()
+    bad_label.labels.insert("bad label!", "x")
+    assert dockerfile(bad_label) is .Err(_)
+    assert oci_config_json(bad_label) is .Err(_)
+}
+
+test "negative: latest at digest is pinned, bad repo separators refused" {
+    let m = sample()
+    m.image = "registry.example.com/shop-api:latest@${digest_a()}"
+    assert !codes(validate_manifest(m, true)).contains("image.latest")
+    assert !is_image_ref("example.com/a..b:v1")
+    assert !is_image_ref("example.com/a.-b:v1")
+    let bad_ref = sample()
+    bad_ref.secret_refs.push("shop-api-db:")
+    assert codes(validate_manifest(bad_ref, true)).contains("secret.ref")
+    let bad_ref2 = sample()
+    bad_ref2.secret_refs.push("shop-api-db:key:extra")
+    assert codes(validate_manifest(bad_ref2, true)).contains("secret.ref")
+}
+
+test "negative: rollback injection wrong gate and fake strategies" {
+    let evil = sample()
+    evil.domain = "x.com; rm -rf / #"
+    assert rollback_plan(evil, "app@${digest_a()}", "app@${digest_b()}", "canary") is .Err(_)
+    let bad_port = sample()
+    bad_port.port = 0
+    assert rollback_plan(bad_port, "app@${digest_a()}", "app@${digest_b()}", "canary") is .Err(_)
+    // Same digest, different tag: nothing to roll back.
+    assert rollback_plan(sample(), "app:v1@${digest_a()}", "app:v2@${digest_a()}", "canary") is .Err(_)
+    let bg = match rollback_plan(sample(), "app@${digest_a()}", "app@${digest_b()}", "blue-green") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    let bg_text = render_rollback_plan(bg)
+    let gate_at = (try bg_text.find("exec deployment/shop-api-green")).ok() ?? 0
+    let switch_at = (try bg_text.find("Switch traffic")).ok() ?? 0
+    assert gate_at > 0 && switch_at > gate_at
+    assert !bg_text.contains("curl --fail")
+    let canary = match rollback_plan(sample(), "app@${digest_a()}", "app@${digest_b()}", "canary") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    let canary_text = render_rollback_plan(canary)
+    let pause_at = (try canary_text.find("rollout pause")).ok() ?? 0
+    let resume_at = (try canary_text.find("rollout resume")).ok() ?? 0
+    assert pause_at > 0 && resume_at > pause_at
+    assert canary_text.contains("rollout undo")
+    let rc = match rollback_plan(sample(), "app@${digest_a()}", "app@${digest_b()}", "recreate") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    assert render_rollback_plan(rc).contains("--replicas=0")
+    // Namespace-explicit variant pins every kubectl command.
+    assert rollback_plan_in_namespace(sample(), "app@${digest_a()}", "app@${digest_b()}", "canary", "") is .Err(_)
+    assert rollback_plan_in_namespace(sample(), "app@${digest_a()}", "app@${digest_b()}", "canary", "Bad NS") is .Err(_)
+    let ns_plan = match rollback_plan_in_namespace(sample(), "app@${digest_a()}", "app@${digest_b()}", "canary", "prod") {
+        .Ok(v) => v, .Err(_) => { assert false; RollbackPlan { app: "".clone(), from_image: "".clone(), to_image: "".clone(), strategy: "".clone(), health_url: "".clone(), steps: Vec.new<RollbackStep>() } },
+    }
+    assert render_rollback_plan(ns_plan).contains("kubectl -n prod")
+}
+
+test "negative: k8s readiness threshold follows retries" {
+    let h = Healthcheck.http("/healthz", 8080)
+    h.retries = 1
+    let text = ok_text(k8s_probes(h, "/usr/local/bin/app", 8080))
+    assert !text.contains("failureThreshold: 2")
+    assert text.contains("failureThreshold: 1")
 }

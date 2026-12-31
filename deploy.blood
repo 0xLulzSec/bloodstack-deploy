@@ -376,8 +376,15 @@ pub fn preview_env(app: str, branch: str, pr: u64, domain: str) -> Result<Previe
     } else {
         "${app_slug}-${branch_slug}"
     }
-    let env_name = truncate_slug("preview-${slug}", 63)
+    // Hash the ORIGINAL app/branch/pr identity, not the slug:
+    // feat/user, feat-user, feat_user and Feat/User slugify alike
+    // but must never share a namespace, hostname, or image tag.
+    let identity = "${app.len()}:${app}|${branch.len()}:${branch}|${pr}"
+    let env_name = truncate_slug("preview-${slug}-${short_hash(identity)}", 63)
     let hostname = if domain.is_empty() { "" } else { "${env_name}.${domain}" }
+    if hostname.len() > 253 {
+        return .Err("preview hostname exceeds 253 bytes: ${hostname.len()}")
+    }
     let url = if hostname.is_empty() { "" } else { "https://${hostname}" }
     .Ok(Preview {
         app: app_slug,
@@ -388,7 +395,7 @@ pub fn preview_env(app: str, branch: str, pr: u64, domain: str) -> Result<Previe
         namespace_name: env_name,
         hostname: hostname,
         url: url,
-        image_tag: truncate_slug("preview-${slug}-${short_hash(slug)}", 128),
+        image_tag: truncate_slug("preview-${slug}-${short_hash(identity)}", 128),
     })
 }
 
@@ -411,7 +418,9 @@ pub fn image_tag_for(branch: str, commit: str) -> Result<str, str> {
 
 pub fn is_preview_expired(created_unix: u64, ttl_hours: u64, now_unix: u64) -> bool {
     if ttl_hours == 0 { return false }
-    now_unix >= created_unix + ttl_hours * 3600
+    if now_unix < created_unix { return false }
+    // Division form: no overflow for huge TTLs (u64::MAX included).
+    (now_unix - created_unix) / 3600 >= ttl_hours
 }
 
 // ---------- image references ----------
@@ -527,6 +536,10 @@ pub fn is_image_ref(ref: str) -> bool {
                 }
                 i = i + 1
             }
+            if part.contains("..") || part.contains(".-") || part.contains("-.")
+                || part.contains("._") || part.contains("_.") {
+                return false
+            }
             let first = part.byte(0)
             let last = part.byte(part.len() - 1)
             if !is_lower(first) && !is_digit(first) { return false }
@@ -623,10 +636,10 @@ pub fn k8s_probes(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str
     if has_errors(issues) { return .Err(format_issues(issues)) }
     let port = if h.port == 0 { app_port } else { h.port }
     if h.command.is_empty() {
-        .Ok("          livenessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: 2\n")
+        .Ok("          livenessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            httpGet:\n              path: ${h.path}\n              port: ${port}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${if h.retries < 2 { h.retries } else { 2 }}\n")
     } else {
         let cmd = json_str_array(healthcheck_command(h, binary_path, app_port))
-        .Ok("          livenessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: 2\n")
+        .Ok("          livenessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${h.retries}\n          readinessProbe:\n            exec:\n              command: ${cmd}\n            initialDelaySeconds: ${h.start_period_s}\n            periodSeconds: ${h.interval_s}\n            timeoutSeconds: ${h.timeout_s}\n            failureThreshold: ${if h.retries < 2 { h.retries } else { 2 }}\n")
     }
 }
 
@@ -673,15 +686,67 @@ fn check_docker_value(field: str, value: str) -> Result<(), str> {
     .Ok(())
 }
 
+fn is_root_user(user: str) -> bool {
+    if user.is_empty() { return true }
+    let first = user.split(":")[0]
+    if first == "root" { return true }
+    if first.is_empty() { return true }
+    let i: u64 = 0
+    loop {
+        if i >= first.len() { break }
+        if first.byte(i) != 48 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// A build-context source path is safe only as a clean relative path:
+// no leading dash (COPY flag smuggling), no absolute path, no ".."
+// component, and never an env/secret file.
+fn is_safe_copy_source(src: str) -> bool {
+    if src.is_empty() || src.starts_with("-") || src.starts_with("/")
+        || src.contains(" ") || contains_newline(src) || src.contains("\\") {
+        return false
+    }
+    for part in src.split("/") {
+        if part == ".." || part == ".env" || part.starts_with(".env.") {
+            return false
+        }
+    }
+    true
+}
+
+fn generator_gate(m: Manifest) -> Result<(), str> {
+    if is_root_user(m.user) {
+        return .Err("user must be a non-root user, not: ${m.user}")
+    }
+    for k in sorted_keys(m.env) {
+        let v = m.env.lookup(k) ?? ""
+        if looks_secret(k) && !v.is_empty() {
+            return .Err("env.${k} holds a literal secret; use secret_refs instead")
+        }
+    }
+    for k in sorted_keys(m.labels) {
+        if !is_label_key(k) { return .Err("invalid label key: ${k}") }
+    }
+    .Ok(())
+}
+
 // Single-binary runtime image. The binary is expected prebuilt in the
 // build context (binary_source); this generator never invents a build
 // stage for a toolchain it cannot see. Runs non-root, exposes one
 // port, carries OCI labels, and self-healthchecks via the binary.
 pub fn dockerfile(m: Manifest) -> Result<str, str> {
+    let gate = generator_gate(m)
+    if gate is .Err(msg) { return .Err(msg.clone()) }
     if m.base_image.is_empty() { return .Err("base_image is empty") }
+    if is_image_ref(m.base_image) && !is_pinned_image(m.base_image)
+        && (image_tag(m.base_image) == "latest" || image_tag(m.base_image).is_empty()) {
+        return .Err("base_image must carry a version tag or digest, not a mutable default: ${m.base_image}")
+    }
     if !is_image_ref(m.base_image) { return .Err("base_image is not a valid image reference: ${m.base_image}") }
-    if m.binary_source.is_empty() || contains_newline(m.binary_source) || m.binary_source.contains(" ") {
-        return .Err("binary_source must be a single build-context path")
+    if !is_safe_copy_source(m.binary_source) {
+        return .Err("binary_source must be a clean relative build-context path: ${m.binary_source}")
     }
     if !m.binary_path.starts_with("/") || contains_newline(m.binary_path) || m.binary_path.contains(" ") {
         return .Err("binary_path must be an absolute path without spaces: ${m.binary_path}")
@@ -709,7 +774,7 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
         }
         let src = extra[0..at]
         let dst = extra[at + 1..extra.len()]
-        if contains_newline(extra) || src.contains(" ") || !dst.starts_with("/") || dst.contains(" ") {
+        if contains_newline(extra) || !is_safe_copy_source(src) || !dst.starts_with("/") || dst.contains(" ") || dst.contains("..") {
             return .Err("extra_copies entry is not a safe copy: ${extra}")
         }
         out.push_str("COPY ${src} ${dst}\n")
@@ -728,11 +793,9 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
         if bad is .Err(msg) { return .Err(msg.clone()) }
         out.push_str("LABEL ${k}=${docker_quote(v)}\n")
     }
-    if !m.user.is_empty() {
-        let bad = check_docker_value("user", m.user)
-        if bad is .Err(msg) { return .Err(msg.clone()) }
-        out.push_str("USER ${m.user}\n")
-    }
+    let bad_user = check_docker_value("user", m.user)
+    if bad_user is .Err(msg) { return .Err(msg.clone()) }
+    out.push_str("USER ${m.user}\n")
     out.push_str("EXPOSE ${m.port}\n")
     out.push_str("${health_line}\n")
     out.push_str("ENTRYPOINT ${json_str_array(m.entrypoint)}\n")
@@ -753,6 +816,20 @@ pub fn dockerignore() -> str {
 // OCI consumers ignore unknown fields. diff_ids are the uncompressed
 // layer digests the caller computed while building layers.
 pub fn oci_config_json(m: Manifest) -> Result<str, str> {
+    let gate = generator_gate(m)
+    if gate is .Err(msg) { return .Err(msg.clone()) }
+    if m.architecture != "amd64" && m.architecture != "arm64" && m.architecture != "arm" && m.architecture != "386" && m.architecture != "riscv64" {
+        return .Err("unknown architecture: ${m.architecture}")
+    }
+    if m.os != "linux" && m.os != "windows" && m.os != "darwin" {
+        return .Err("unknown os: ${m.os}")
+    }
+    for k in sorted_keys(m.env) {
+        if !is_env_name(k) { return .Err("invalid environment variable name: ${k}") }
+        if contains_newline(m.env.lookup(k) ?? "") {
+            return .Err("env.${k} must be single-line")
+        }
+    }
     if m.port == 0 || m.port > 65535 { return .Err("port out of range: ${m.port}") }
     if m.entrypoint.is_empty() { return .Err("entrypoint is empty") }
     for d in m.diff_ids {
@@ -806,9 +883,27 @@ pub fn oci_config_json(m: Manifest) -> Result<str, str> {
     out.push_str("    \"type\": \"layers\",\n")
     out.push_str("    \"diff_ids\": [${std.text.join(diff_parts, ", ")}]\n")
     out.push_str("  },\n")
-    out.push_str("  \"history\": [\n")
-    out.push_str("    {\"created\": ${json_str(m.created)}, \"created_by\": \"bloodstack-deploy\", \"comment\": ${json_str(m.app)}}\n")
-    out.push_str("  ]\n")
+    // History must line up with diff_ids: no layers, no history;
+    // an empty created timestamp is omitted, never emitted invalid.
+    out.push_str("  \"history\": [")
+    if m.diff_ids.is_empty() {
+        out.push_str("]\n")
+    } else {
+        out.push_str("\n")
+        let hi: u64 = 0
+        loop {
+            if hi >= m.diff_ids.len() { break }
+            if m.created.is_empty() {
+                out.push_str("    {\"created_by\": \"bloodstack-deploy\", \"comment\": ${json_str(m.app)}}")
+            } else {
+                out.push_str("    {\"created\": ${json_str(m.created)}, \"created_by\": \"bloodstack-deploy\", \"comment\": ${json_str(m.app)}}")
+            }
+            if hi + 1 < m.diff_ids.len() { out.push_str(",") }
+            out.push_str("\n")
+            hi = hi + 1
+        }
+        out.push_str("  ]\n")
+    }
     out.push_str("}\n")
     .Ok(out.to_str() ?? "")
 }
@@ -832,7 +927,10 @@ pub fn format_issues(issues: Vec<Issue>) -> str {
 
 fn looks_secret(name: str) -> bool {
     let upper = ascii_upper(name)
-    upper.contains("PASSWORD") || upper.contains("SECRET") || upper.contains("TOKEN") || upper.contains("API_KEY") || upper.contains("PRIVATE_KEY")
+    upper.contains("PASSWORD") || upper.contains("SECRET") || upper.contains("TOKEN")
+        || upper.contains("API_KEY") || upper.contains("PRIVATE_KEY")
+        || upper.contains("ACCESS_KEY") || upper == "DATABASE_URL"
+        || upper.ends_with("_DSN") || upper == "DSN"
 }
 
 fn ascii_upper(s: str) -> str {
@@ -873,7 +971,7 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
         if production && !is_pinned_image(m.image) {
             out.push(issue("error", "image.unpinned", "image", "production image must be digest-pinned (name@sha256:...)"))
         }
-        if image_tag(m.image) == "latest" || (image_tag(m.image).is_empty() && !is_pinned_image(m.image)) {
+        if !is_pinned_image(m.image) && (image_tag(m.image) == "latest" || image_tag(m.image).is_empty()) {
             let sev = if production { "error" } else { "warning" }
             out.push(issue(sev, "image.latest", "image", "image uses a mutable tag; pin a version or digest"))
         }
@@ -881,7 +979,7 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
     if !m.base_image.is_empty() {
         if !is_image_ref(m.base_image) {
             out.push(issue("error", "base.ref", "base_image", "base_image is not a valid OCI reference: ${m.base_image}"))
-        } else if image_tag(m.base_image) == "latest" || (image_tag(m.base_image).is_empty() && !is_pinned_image(m.base_image)) {
+        } else if !is_pinned_image(m.base_image) && (image_tag(m.base_image) == "latest" || image_tag(m.base_image).is_empty()) {
             out.push(issue("warning", "base.latest", "base_image", "base image uses a mutable tag; pin a version or digest"))
         }
     }
@@ -915,8 +1013,12 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
     }
     let seen_secrets = Vec.new<str>()
     for ref in m.secret_refs {
-        let name = ref.split(":")[0]
-        if !is_dns_label(name) || name.is_empty() || contains_newline(ref) || ref.contains(" ") {
+        let parts = ref.split(":")
+        let name = parts[0]
+        let key_ok = if parts.len() == 1 { true } else if parts.len() == 2 {
+            !parts[1].is_empty() && is_env_name(parts[1].replace("-", "_").replace(".", "_"))
+        } else { false }
+        if !is_dns_label(name) || !key_ok || contains_newline(ref) || ref.contains(" ") {
             out.push(issue("error", "secret.ref", "secret_refs", "secret reference must be \"name\" or \"name:key\": ${ref}"))
         }
         if seen_secrets.contains(ref) {
@@ -942,7 +1044,7 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
     if m.health.port != 0 && m.health.port != m.port {
         out.push(issue("warning", "health.port_mismatch", "health.port", "health port differs from the app port"))
     }
-    if m.user.is_empty() || m.user == "root" || m.user == "0" || m.user.starts_with("0:") {
+    if is_root_user(m.user) {
         let sev = if production { "error" } else { "warning" }
         out.push(issue(sev, "user.root", "user", "container should run as a non-root user"))
     }
@@ -982,7 +1084,26 @@ pub fn validate_manifest(m: Manifest, production: bool) -> Vec<Issue> {
 // Build an ordered rollback plan. The previous image must be
 // digest-pinned: rolling back to a mutable tag can land on bits that
 // were never the ones that ran before.
+fn shell_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
 pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strategy: str) -> Result<RollbackPlan, str> {
+    rollback_plan_inner(m, current_image, previous_image, strategy, "")
+}
+
+// Namespace-explicit variant: every kubectl command is pinned to
+// that namespace so a plan cannot silently act on the operator's
+// current-context cluster namespace. Empty/invalid is refused.
+pub fn rollback_plan_in_namespace(m: Manifest, current_image: str, previous_image: str, strategy: str, ns_name: str) -> Result<RollbackPlan, str> {
+    if ns_name.is_empty() || !is_dns_label(ns_name) {
+        return .Err("namespace must be a DNS label: ${ns_name}")
+    }
+    rollback_plan_inner(m, current_image, previous_image, strategy, ns_name)
+}
+
+fn rollback_plan_inner(m: Manifest, current_image: str, previous_image: str, strategy: str, ns_name: str) -> Result<RollbackPlan, str> {
+    let ns = if ns_name.is_empty() { "".clone() } else { " -n ${ns_name}" }
     if !is_dns_label(m.app) { return .Err("app must be a DNS label: ${m.app}") }
     if !is_image_ref(current_image) { return .Err("current image is not a valid OCI reference: ${current_image}") }
     if !is_image_ref(previous_image) { return .Err("previous image is not a valid OCI reference: ${previous_image}") }
@@ -991,6 +1112,23 @@ pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strat
     }
     if current_image == previous_image {
         return .Err("current and previous images are identical; nothing to roll back")
+    }
+    if is_pinned_image(current_image)
+        && image_digest(current_image) == image_digest(previous_image) {
+        return .Err("current and previous images share one digest; nothing to roll back")
+    }
+    if !m.domain.is_empty() && !is_hostname(m.domain) {
+        return .Err("domain is not a valid hostname: ${m.domain}")
+    }
+    if m.port == 0 || m.port > 65535 {
+        return .Err("port out of range: ${m.port}")
+    }
+    if m.replicas == 0 || m.replicas > 100 {
+        return .Err("replicas out of range: ${m.replicas}")
+    }
+    if !m.binary_path.starts_with("/") || m.binary_path.contains(" ")
+        || contains_newline(m.binary_path) {
+        return .Err("binary_path must be an absolute path without spaces: ${m.binary_path}")
     }
     if strategy != "canary" && strategy != "blue-green" && strategy != "recreate" {
         return .Err("strategy must be canary, blue-green, or recreate: ${strategy}")
@@ -1003,12 +1141,24 @@ pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strat
     } else {
         "https://${m.domain}${health_path}"
     }
+    // Blue-green must gate GREEN itself, before traffic moves: exec
+    // into the green deployment, never curl the production domain
+    // (that still serves the old version and gates green falsely).
+    let green_gate = if m.health.command.is_empty() {
+        "kubectl${ns} exec deployment/${m.app}-green -- ${m.binary_path} --healthcheck http://127.0.0.1:${m.port}${health_path}"
+    } else {
+        let quoted = Vec.new<str>()
+        for arg in m.health.command { quoted.push(shell_quote(arg)) }
+        "kubectl${ns} exec deployment/${m.app}-green -- ${std.text.join(quoted, " ")}"
+    }
+    let curl_gate = "curl --fail --silent --max-time 10 ${shell_quote(health_url)}"
+    let gate_fail = "If this gate fails: STOP, keep the deploy freeze, run kubectl${ns} rollout undo deployment/${m.app}, and do not unfreeze."
     let steps = Vec.new<RollbackStep>()
     let order: u64 = 1
     steps.push(RollbackStep {
         order: order,
         title: "Freeze deploys",
-        command: "kubectl annotate deployment/${m.app} bloodstack.dev/deploy-freeze=rollback --overwrite".clone(),
+        command: "kubectl${ns} annotate deployment/${m.app} bloodstack.dev/deploy-freeze=rollback --overwrite".clone(),
         verify: "No new rollout starts while the rollback runs",
         timeout_s: 60,
     })
@@ -1016,8 +1166,8 @@ pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strat
     steps.push(RollbackStep {
         order: order,
         title: "Snapshot current state",
-        command: "kubectl get deployment/${m.app} -o yaml > ${m.app}-before-rollback.yaml".clone(),
-        verify: "Snapshot file exists and names ${current_image}".clone(),
+        command: "kubectl${ns} get deployment/${m.app} -o jsonpath='{.spec.template.spec.containers[0].image}' > ${m.app}-before-rollback-image.txt".clone(),
+        verify: "Snapshot file contains exactly ${current_image} (image only; no env/secret material is dumped)".clone(),
         timeout_s: 60,
     })
     order = order + 1
@@ -1025,23 +1175,23 @@ pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strat
         steps.push(RollbackStep {
             order: order,
             title: "Stand up previous version alongside",
-            command: "kubectl set image deployment/${m.app}-green app=${previous_image} && kubectl rollout status deployment/${m.app}-green --timeout=300s".clone(),
+            command: "kubectl${ns} set image deployment/${m.app}-green app=${previous_image} && kubectl${ns} rollout status deployment/${m.app}-green --timeout=300s".clone(),
             verify: "Green deployment is fully available before any traffic moves",
             timeout_s: 300,
         })
         order = order + 1
         steps.push(RollbackStep {
             order: order,
-            title: "Health-gate the previous version",
-            command: "curl --fail --silent --max-time 10 ${health_url}".clone(),
-            verify: "Health endpoint returns success on the previous version",
+            title: "Health-gate green before any traffic moves",
+            command: green_gate.clone(),
+            verify: "Green itself is healthy (exec into green, not the production domain). ${gate_fail}".clone(),
             timeout_s: 120,
         })
         order = order + 1
         steps.push(RollbackStep {
             order: order,
             title: "Switch traffic",
-            command: "kubectl patch service/${m.app} -p '{\"spec\":{\"selector\":{\"version\":\"green\"}}}'".clone(),
+            command: "kubectl${ns} patch service/${m.app} -p '{\"spec\":{\"selector\":{\"version\":\"green\"}}}'".clone(),
             verify: "Service selector points at the previous version",
             timeout_s: 60,
         })
@@ -1049,24 +1199,24 @@ pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strat
     } else if strategy == "canary" {
         steps.push(RollbackStep {
             order: order,
-            title: "Start rolling rollback",
-            command: "kubectl set image deployment/${m.app} app=${previous_image} && kubectl rollout status deployment/${m.app} --timeout=300s".clone(),
-            verify: "First rolled-back pods pass the healthcheck; pause the rollout if they do not",
+            title: "Start canary rollback and pause it",
+            command: "kubectl${ns} set image deployment/${m.app} app=${previous_image} && kubectl${ns} rollout pause deployment/${m.app}".clone(),
+            verify: "Rollout is PAUSED with only the first rolled-back pods up; do not resume yet",
             timeout_s: 300,
         })
         order = order + 1
         steps.push(RollbackStep {
             order: order,
-            title: "Health-gate and watch errors",
-            command: "curl --fail --silent --max-time 10 ${health_url}".clone(),
-            verify: "Health endpoint succeeds and error rate is back to baseline",
+            title: "Health-gate the canary pods before full traffic",
+            command: curl_gate.clone(),
+            verify: "Health endpoint succeeds and error rate is back to baseline while paused. ${gate_fail}".clone(),
             timeout_s: 600,
         })
         order = order + 1
         steps.push(RollbackStep {
             order: order,
-            title: "Complete the rollback",
-            command: "kubectl rollout status deployment/${m.app} --timeout=300s".clone(),
+            title: "Resume and complete the rollback",
+            command: "kubectl${ns} rollout resume deployment/${m.app} && kubectl${ns} rollout status deployment/${m.app} --timeout=300s".clone(),
             verify: "All ${m.replicas} replicas run ${previous_image}".clone(),
             timeout_s: 300,
         })
@@ -1075,16 +1225,16 @@ pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strat
         steps.push(RollbackStep {
             order: order,
             title: "Recreate with previous image",
-            command: "kubectl set image deployment/${m.app} app=${previous_image} && kubectl rollout status deployment/${m.app} --timeout=300s".clone(),
-            verify: "Deployment is available on the previous image",
+            command: "kubectl${ns} scale deployment/${m.app} --replicas=0 && kubectl${ns} set image deployment/${m.app} app=${previous_image} && kubectl${ns} scale deployment/${m.app} --replicas=${m.replicas} && kubectl${ns} rollout status deployment/${m.app} --timeout=300s".clone(),
+            verify: "Old pods fully stopped before new ones start (true recreate; expect downtime), then deployment is available on the previous image",
             timeout_s: 300,
         })
         order = order + 1
         steps.push(RollbackStep {
             order: order,
             title: "Health-gate the previous version",
-            command: "curl --fail --silent --max-time 10 ${health_url}".clone(),
-            verify: "Health endpoint returns success on the previous version",
+            command: curl_gate.clone(),
+            verify: "Health endpoint returns success on the previous version. ${gate_fail}".clone(),
             timeout_s: 120,
         })
         order = order + 1
@@ -1092,7 +1242,7 @@ pub fn rollback_plan(m: Manifest, current_image: str, previous_image: str, strat
     steps.push(RollbackStep {
         order: order,
         title: "Unfreeze and record",
-        command: "kubectl annotate deployment/${m.app} bloodstack.dev/deploy-freeze- && kubectl annotate deployment/${m.app} bloodstack.dev/rolled-back-from=${current_image} --overwrite".clone(),
+        command: "kubectl${ns} annotate deployment/${m.app} bloodstack.dev/deploy-freeze- && kubectl${ns} annotate deployment/${m.app} bloodstack.dev/rolled-back-from=${current_image} --overwrite".clone(),
         verify: "Freeze removed and the rollback is recorded on the deployment",
         timeout_s: 60,
     })
