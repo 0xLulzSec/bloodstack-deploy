@@ -166,6 +166,16 @@ fn lower_byte(b: u8) -> u8 {
     if is_upper(b) { b + 32 } else { b }
 }
 
+// Bytes -> str, fail-closed: on invalid UTF-8 the caller-supplied
+// fallback is used, never a silent empty string that would blind
+// a scanner or void a rendered document (ERR-20261231-003).
+fn bytes_str(buf: std.bytes.Bytes, fallback: str) -> str {
+    match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => fallback.clone(),
+    }
+}
+
 pub fn ascii_lower(s: str) -> str {
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -174,7 +184,7 @@ pub fn ascii_lower(s: str) -> str {
         buf.push_byte(lower_byte(s.byte(i)))
         i = i + 1
     }
-    buf.to_str() ?? s.clone()
+    bytes_str(buf, s)
 }
 
 fn contains_newline(s: str) -> bool {
@@ -210,7 +220,7 @@ pub fn json_escape(s: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    bytes_str(buf, "\\ufffd")
 }
 
 fn json_str(s: str) -> str { "\"${json_escape(s)}\"" }
@@ -221,27 +231,29 @@ fn json_str_array(items: Vec<str>) -> str {
     "[${std.text.join(parts, ", ")}]"
 }
 
-// FNV-1a 32-bit, rendered as 8 lowercase hex digits. Deterministic
+// FNV-1a 64-bit, rendered as 16 lowercase hex digits. Deterministic
 // across runs and platforms; used only to disambiguate names, never
-// as a security digest.
+// as a security digest. 64 bits (not 32): preview env/host/tag
+// identity must not birthday-collide in tens of thousands of branch
+// names and overwrite another preview (audit DEPLOY-08).
 pub fn short_hash(s: str) -> str {
-    let h: u64 = 2166136261
+    let h: u64 = 14695981039346656037
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
-        h = ((h ^ s.byte(i).to_u64()) * 16777619) % 4294967296
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211)
         i = i + 1
     }
     let hex = "0123456789abcdef"
     let buf = std.bytes.Bytes.new()
-    let shift: u64 = 28
+    let shift: u64 = 60
     loop {
         let digit = (h / pow2(shift)) % 16
         buf.push_byte(hex.byte(digit))
         if shift == 0 { break }
         shift = shift - 4
     }
-    buf.to_str() ?? "00000000"
+    bytes_str(buf, "0000000000000000")
 }
 
 fn pow2(n: u64) -> u64 {
@@ -278,7 +290,7 @@ pub fn slugify(s: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    bytes_str(buf, "")
 }
 
 pub fn is_dns_label(s: str) -> bool {
@@ -335,7 +347,8 @@ pub fn is_env_name(s: str) -> bool {
 // different environments.
 fn truncate_slug(full: str, max: u64) -> str {
     if full.len() <= max { return full.clone() }
-    let keep = max - 9
+    if max <= 17 { return short_hash(full)[0..max].clone() }
+    let keep = max - 17
     let head = full[0..keep].clone()
     let trimmed = trim_dashes(head)
     "${trimmed}-${short_hash(full)}"
@@ -361,7 +374,7 @@ fn trim_dashes(s: str) -> str {
 // env_name / namespace_name: "preview-<app>-<branch>" (or "...-pr-<n>-<branch>"),
 // capped at the 63-byte DNS label limit with a hash suffix when cut.
 // hostname: "<env_name>.<domain>" when a domain is given.
-// image_tag: "preview-<slug>-<hash8>", always carrying the hash so a
+// image_tag: "preview-<slug>-<hash16>", always carrying the hash so a
 // rebuilt preview never silently reuses another branch's tag.
 pub fn preview_env(app: str, branch: str, pr: u64, domain: str) -> Result<Preview, str> {
     let app_slug = slugify(app)
@@ -482,8 +495,68 @@ fn has_byte(s: str, byte: u8) -> bool {
     false
 }
 
+// Bracketed IPv6 literal body (no brackets): hex groups, at most
+// one "::", optional dotted-quad tail. Conservative, fail-closed.
+fn is_ipv6(s: str) -> bool {
+    if s.is_empty() || s.len() > 45 || !s.contains(":") { return false }
+    if s.contains(":::") { return false }
+    let doubles: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i + 1 >= s.len() { break }
+        if s.byte(i) == 58 && s.byte(i + 1) == 58 { doubles = doubles + 1 }
+        i = i + 1
+    }
+    if doubles > 1 { return false }
+    for group in s.split(":") {
+        if group.is_empty() {
+            if doubles == 0 { return false }
+            continue
+        }
+        if group.contains(".") {
+            let octets = group.split(".")
+            if octets.len() != 4 { return false }
+            for octet in octets {
+                if octet.is_empty() || octet.len() > 3 { return false }
+                let v: u64 = 0
+                let j: u64 = 0
+                loop {
+                    if j >= octet.len() { break }
+                    if !is_digit(octet.byte(j)) { return false }
+                    v = v * 10 + (octet.byte(j) - 48).to_u64()
+                    j = j + 1
+                }
+                if v > 255 { return false }
+            }
+            continue
+        }
+        if group.len() > 4 { return false }
+        let j: u64 = 0
+        loop {
+            if j >= group.len() { break }
+            if !is_hex(group.byte(j)) { return false }
+            j = j + 1
+        }
+    }
+    true
+}
+
+fn is_valid_port_text(t: str) -> bool {
+    if t.is_empty() || t.len() > 5 { return false }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= t.len() { break }
+        if !is_digit(t.byte(i)) { return false }
+        v = v * 10 + (t.byte(i) - 48).to_u64()
+        i = i + 1
+    }
+    v >= 1 && v <= 65535
+}
+
 // Conservative OCI/Docker reference check: lowercase repository path,
-// optional registry host[:port], optional :tag, optional @sha256:digest.
+// optional registry host[:port] (hostname case-insensitive, bracketed
+// IPv6 allowed), optional :tag, optional @sha256:digest.
 pub fn is_image_ref(ref: str) -> bool {
     if ref.is_empty() || ref.len() > 512 || contains_newline(ref) || ref.contains(" ") {
         return false
@@ -519,16 +592,25 @@ pub fn is_image_ref(ref: str) -> bool {
         let part = parts[idx]
         if part.is_empty() { return false }
         // First component may be a registry host with a port.
-        let is_registry = idx == 0 && parts.len() > 1 && (part.contains(".") || part.contains(":") || part == "localhost")
+        let is_registry = idx == 0 && parts.len() > 1 && (part.contains(".") || part.contains(":") || ascii_lower(part) == "localhost")
         if is_registry {
-            let host = part.split(":")[0]
-            if host != "localhost" && !is_hostname(host) { return false }
-            if part.contains(":") {
-                let port_text = part[host.len() + 1..part.len()]
-                let port: Option<u64> = try std.num.parse_u64(port_text)
-                if port is .None { return false }
-                let p = port ?? 0
-                if p == 0 || p > 65535 { return false }
+            if part.starts_with("[") {
+                // [ipv6] or [ipv6]:port
+                let close = part.find("]") ?? part.len()
+                if close >= part.len() || close < 3 { return false }
+                if !is_ipv6(part[1..close]) { return false }
+                if close + 1 < part.len() {
+                    if part.byte(close + 1) != 58 { return false }
+                    if !is_valid_port_text(part[close + 2..part.len()]) { return false }
+                }
+            } else {
+                let host = part.split(":")[0]
+                // Registry hostnames are case-insensitive; the
+                // repository path below stays lowercase-only.
+                if ascii_lower(host) != "localhost" && !is_hostname(ascii_lower(host)) { return false }
+                if part.contains(":") {
+                    if !is_valid_port_text(part[host.len() + 1..part.len()]) { return false }
+                }
             }
         } else {
             let i: u64 = 0
@@ -562,6 +644,34 @@ fn issue(severity: str, code: str, field: str, message: str) -> Issue {
     Issue { severity: severity.clone(), code: code.clone(), field: field.clone(), message: message.clone() }
 }
 
+// Health path allowlist, fail-closed (audit DEPLOY-01): a path like
+// /<svg/onload=alert(1)> used to validate and land raw in the
+// rollback plan Markdown (raw-HTML XSS / Markdown injection).
+// Percent escapes must be well-formed; no traversal segments.
+fn is_health_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 2048 || !path.starts_with("/") { return false }
+    if path.contains("//") || path.contains("/../") || path.ends_with("/..")
+        || path.contains("/./") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= path.len() { break }
+        let b = path.byte(i)
+        let ok = is_alnum(b) || b == 47 || b == 45 || b == 46 || b == 95
+            || b == 126 || b == 63 || b == 61 || b == 38 || b == 43
+            || b == 44 || b == 58 || b == 59 || b == 64 || b == 33
+            || b == 36 || b == 42
+        if b == 37 {
+            if i + 2 >= path.len() || cred_hex_value(path.byte(i + 1)) < 0
+                || cred_hex_value(path.byte(i + 2)) < 0 { return false }
+            i = i + 3
+            continue
+        }
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
 pub fn validate_healthcheck(h: Healthcheck) -> Vec<Issue> {
     let out = Vec.new<Issue>()
     let has_path = !h.path.is_empty()
@@ -575,9 +685,8 @@ pub fn validate_healthcheck(h: Healthcheck) -> Vec<Issue> {
     if has_path && !h.path.starts_with("/") {
         out.push(issue("error", "health.path", "health.path", "health path must start with /: ${h.path}"))
     }
-    if has_control(h.path) || h.path.contains(" ")
-        || h.path.contains("\\") || h.path.contains("`") {
-        out.push(issue("error", "health.path", "health.path", "health path must not contain spaces, controls, backslashes, or backticks"))
+    if has_path && !is_health_path(h.path) {
+        out.push(issue("error", "health.path", "health.path", "health path must be an ASCII URL path (letters, digits, /-._~% and ?=&+,:;@!$* only; no <>()[]{}\"'\\`^| or spaces)"))
     }
     if h.port > 65535 {
         out.push(issue("error", "health.port", "health.port", "health port out of range: ${h.port}"))
@@ -674,6 +783,11 @@ pub fn k8s_probes(h: Healthcheck, binary_path: str, app_port: u64) -> Result<str
 // ---------- OCI labels / annotations ----------
 
 pub fn oci_labels(m: Manifest) -> Map<str, str> {
+    // Fail-closed filter (audit DEPLOY-11): this map is published
+    // with the image, so a direct caller must not be able to leak
+    // a secret/control-laden custom label or a raw app title
+    // through it by skipping validate_manifest/the generators.
+    // Anything that would fail the generator gate is dropped.
     let out = Map.new<str, str>()
     for k in sorted_keys(m.labels) {
         // The org.opencontainers.* namespace is reserved: custom
@@ -682,13 +796,16 @@ pub fn oci_labels(m: Manifest) -> Map<str, str> {
         // so a spoofed label is dropped here and refused by
         // validate_manifest / the generators.
         if is_reserved_label_key(k) { continue }
-        out.insert(k.clone(), m.labels.lookup(k) ?? "")
+        let v = m.labels.lookup(k) ?? ""
+        if !is_label_key(k) || has_control(v) || has_unicode_line_sep(v) { continue }
+        if (looks_secret(k) && !v.is_empty()) || secret_value_error(v) { continue }
+        out.insert(k.clone(), v.clone())
     }
-    if !m.version.is_empty() { out.insert("org.opencontainers.image.version", m.version.clone()) }
-    if !m.revision.is_empty() { out.insert("org.opencontainers.image.revision", m.revision.clone()) }
-    if !m.source.is_empty() { out.insert("org.opencontainers.image.source", m.source.clone()) }
-    if !m.created.is_empty() { out.insert("org.opencontainers.image.created", m.created.clone()) }
-    out.insert("org.opencontainers.image.title", m.app.clone())
+    if !m.version.is_empty() && is_version_label(m.version) { out.insert("org.opencontainers.image.version", m.version.clone()) }
+    if !m.revision.is_empty() && is_revision_id(m.revision) { out.insert("org.opencontainers.image.revision", m.revision.clone()) }
+    if !m.source.is_empty() && is_source_uri(m.source) { out.insert("org.opencontainers.image.source", m.source.clone()) }
+    if !m.created.is_empty() && is_rfc3339_utc(m.created) { out.insert("org.opencontainers.image.created", m.created.clone()) }
+    if is_dns_label(m.app) { out.insert("org.opencontainers.image.title", m.app.clone()) }
     out
 }
 
@@ -710,7 +827,7 @@ fn docker_quote(s: str) -> str {
         buf.push_byte(b)
         i = i + 1
     }
-    "\"${buf.to_str() ?? ""}\""
+    "\"${bytes_str(buf, "invalid")}\""
 }
 
 // Unicode line/paragraph separators and NEL are newlines to
@@ -848,7 +965,7 @@ fn cred_sanitize(bs: Vec<u8>) -> str {
         // a shape-only check passes: overlong E0/F0 sequences,
         // UTF-16 surrogates (ED A0..ED BF), and code points above
         // U+10FFFF (F4 90..). Passing any of them through made
-        // buf.to_str() fail and return "" for the whole value,
+        // conversion fail and void the whole scanned value,
         // blinding the credential scan (audit bypass).
         if ok && need >= 3 {
             let second = bs[i + 1]
@@ -871,7 +988,9 @@ fn cred_sanitize(bs: Vec<u8>) -> str {
             i = i + 1
         }
     }
-    buf.to_str() ?? ""
+    // Unreachable after strict validation; if it ever fired, the
+    // sentinel itself scans as a credential (fail-closed), never "".
+    bytes_str(buf, " password=invalid-utf8-secret ")
 }
 
 // One decoding pass: %XX percent escapes, \uXXXX and \xXX string
@@ -1059,7 +1178,7 @@ fn cred_strip_format(s: str) -> str {
         }
         i = i + need
     }
-    buf.to_str() ?? s.clone()
+    bytes_str(buf, " password=invalid-utf8-secret ")
 }
 
 fn cred_normalize(s: str) -> str {
@@ -1224,9 +1343,16 @@ fn cred_sensitive_key(raw_key: str) -> bool {
         }
         i = i + 1
     }
-    let key = buf.to_str() ?? ""
+    let key = bytes_str(buf, "password")
     if key == "key" || key == "sig" || key == "pwd" || key == "pass"
         || key == "auth" || key == "dsn" || key == "bearer" {
+        return true
+    }
+    // Bare *_KEY is sensitive unless it is exactly *_PUBLIC_KEY:
+    // NOTPUBLIC_KEY / PUBLICITY_KEY must not inherit the exemption
+    // by containing the substring PUBLIC (audit DEPLOY-04).
+    if (key == "key" || key.ends_with("_key"))
+        && key != "public_key" && !key.ends_with("_public_key") {
         return true
     }
     for needle in ["token", "secret", "password", "passwd", "api_key",
@@ -1247,9 +1373,49 @@ fn cred_placeholder(v: str) -> bool {
         "your-token", "your_token", "xxxx", "todo"] {
         if lower == word { return true }
     }
-    if lower.len() >= 2 && lower.byte(0) == 36 && lower.byte(1) == 123 { return true }
-    if lower.starts_with("{{") { return true }
-    if lower.starts_with("<") && lower.ends_with(">") { return true }
+    // Reference forms only, whole-value and strictly shaped
+    // (audit DEPLOY-05): a bare prefix used to exempt a literal
+    // secret ("token=${hunter2secret}", "<hunter2secret>").
+    // ${NAME} / $NAME with an env-style NAME (uppercase, digits,
+    // underscore; a lowercase ${hunter2secret} is a literal).
+    let raw = v.trim()
+    if raw.len() >= 5 && raw.byte(0) == 36 && raw.byte(1) == 123 && raw.ends_with("}") {
+        let inner = raw[2..raw.len() - 1].clone()
+        if is_env_name(inner) && inner == ascii_upper(inner) { return true }
+        return false
+    }
+    if raw.starts_with("$") && raw.len() >= 3 {
+        let inner = raw[1..raw.len()].clone()
+        if is_env_name(inner) && inner == ascii_upper(inner) { return true }
+        return false
+    }
+    // {{ .Values.x }} / {{ values.x }} template references: the
+    // inner path must contain a dot; {{hunter2secret}} is literal.
+    if raw.starts_with("{{") && raw.ends_with("}}") && raw.len() >= 7 {
+        let inner = raw[2..raw.len() - 2].trim()
+        if !inner.contains(".") { return false }
+        let i: u64 = 0
+        loop {
+            if i >= inner.len() { break }
+            let b = inner.byte(i)
+            if !is_alnum(b) && b != 46 && b != 95 && b != 45 { return false }
+            i = i + 1
+        }
+        return true
+    }
+    // <YOUR_TOKEN> style: uppercase placeholder words only.
+    if raw.starts_with("<") && raw.ends_with(">") && raw.len() >= 5 {
+        let inner = raw[1..raw.len() - 1].clone()
+        if inner != ascii_upper(inner) { return false }
+        let i: u64 = 0
+        loop {
+            if i >= inner.len() { break }
+            let b = inner.byte(i)
+            if !is_upper(b) && !is_digit(b) && b != 95 && b != 45 { return false }
+            i = i + 1
+        }
+        return true
+    }
     false
 }
 
@@ -1257,6 +1423,54 @@ fn cred_placeholder(v: str) -> bool {
 // query strings, fragments, form bodies, header-ish text, and
 // "--flag=value" arguments all land here.
 fn cred_assignment_scan(norm: str) -> bool {
+    // Spaced form first (audit DEPLOY-03): "password = hunter2",
+    // "password: hunter2", "--token = hunter2", quoted variants.
+    // Segment splitting below sees only "password", "=", "hunter2"
+    // and checks nothing, so scan whitespace tokens as triples.
+    let tokens = Vec.new<str>()
+    let t_start: u64 = 0
+    let ti: u64 = 0
+    loop {
+        let at_end = ti >= norm.len()
+        let b = if at_end { 32 } else { norm.byte(ti) }
+        if at_end || b == 32 || b == 9 || b == 10 || b == 13
+            || b == 38 || b == 59 || b == 44 {
+            if ti > t_start { tokens.push(norm[t_start..ti].clone()) }
+            t_start = ti + 1
+            if at_end { break }
+        }
+        ti = ti + 1
+    }
+    let k: u64 = 0
+    loop {
+        if k >= tokens.len() { break }
+        let key_tok = tokens[k].trim()
+        // key=value / key: with the value as the next token.
+        if (key_tok.ends_with("=") || key_tok.ends_with(":"))
+            && key_tok.len() > 1 && k + 1 < tokens.len() {
+            let key = key_tok[0..key_tok.len() - 1]
+            let value = tokens[k + 1].trim().trim_matches("\"").trim_matches("'")
+            if cred_sensitive_key(key) && value.len() >= 3
+                && !cred_placeholder(value) { return true }
+        }
+        // key =value / key :value (separator glued to value)
+        if (key_tok.starts_with("=") || key_tok.starts_with(":"))
+            && key_tok.len() > 1 && k > 0 {
+            let value = key_tok[1..key_tok.len()].trim().trim_matches("\"").trim_matches("'")
+            if cred_sensitive_key(tokens[k - 1]) && value.len() >= 3
+                && !cred_placeholder(value) { return true }
+        }
+        // key = value / key : value / key := value
+        if k + 2 < tokens.len() {
+            let sep = tokens[k + 1].trim()
+            if sep == "=" || sep == ":" || sep == ":=" {
+                let value = tokens[k + 2].trim().trim_matches("\"").trim_matches("'")
+                if cred_sensitive_key(key_tok) && value.len() >= 3
+                    && !cred_placeholder(value) { return true }
+            }
+        }
+        k = k + 1
+    }
     let seg_start: u64 = 0
     let i: u64 = 0
     loop {
@@ -1373,6 +1587,10 @@ fn cred_hex_decode(cand: str) -> str {
 // whose payload decodes to user:password.
 fn cred_basic_scan(norm: str) -> bool {
     let lower = ascii_lower(norm)
+    // Hoisted once (audit DEPLOY-07): checking this inside the
+    // per-candidate loop rescanned the whole value for every
+    // "basic <candidate>" occurrence -- quadratic CPU.
+    let has_authorization = lower.contains("authorization")
     let i: u64 = 0
     loop {
         if i + 5 > lower.len() { break }
@@ -1406,8 +1624,10 @@ fn cred_basic_scan(norm: str) -> bool {
                 let cand = norm[cand_start..pos].clone()
                 let decoded = cred_b64_decode(cand)
                 if decoded.contains(":") { return true }
-                if lower.contains("authorization") { return true }
+                if has_authorization { return true }
             }
+            // Skip past this candidate: never rescan its bytes.
+            if pos > i { i = pos; continue }
         }
         i = i + 1
     }
@@ -1418,10 +1638,17 @@ fn cred_basic_scan(norm: str) -> bool {
 // rescan the plaintext (bounded depth, so double wrapping is
 // caught without unbounded recursion).
 fn cred_encoded_scan(norm: str, depth: u64) -> bool {
-    if depth >= 2 || norm.len() > 16384 { return false }
+    // Depth 8, no size exemption (audit DEPLOY-06): triple-base64
+    // and >16KiB / >8KiB-run payloads used to skip this scan.
+    // Still encoded-looking at the depth cap is refused, and
+    // secret_value_error caps total value size, so work is bounded.
+    if depth >= 8 {
+        return norm.len() >= 16 && cred_b64_decode(norm.trim()).len() >= 8
+    }
     // Whole value with whitespace removed (split base64).
     let compact = norm.replace(" ", "").replace("\t", "")
-    if compact.len() >= 16 && compact.len() != norm.len() {
+    let compact_scanned = compact.len() >= 16 && compact.len() != norm.len()
+    if compact_scanned {
         let decoded = cred_b64_decode(compact)
         if !decoded.is_empty() && cred_scan(decoded, depth + 1) {
             return true
@@ -1450,10 +1677,15 @@ fn cred_encoded_scan(norm: str, depth: u64) -> bool {
             i = i + 1
         }
         let run_len = i - start
-        if run_len >= 16 && run_len <= 8192 {
+        if run_len >= 16 {
             let run = norm[start..i].clone()
+            // Dedupe: the compact whole-value decode above already
+            // scanned this exact run; rescanning branches the
+            // recursion exponentially at depth 8.
+            if compact_scanned && run == compact { continue }
             let decoded = cred_b64_decode(run.clone())
-            if decoded.len() >= 8 && cred_scan(decoded, depth + 1) {
+            if decoded.len() >= 8 && decoded != run
+                && cred_scan(decoded, depth + 1) {
                 return true
             }
             if all_hex && run_len >= 32 {
@@ -1483,6 +1715,9 @@ fn looks_like_credential_value(v: str) -> bool {
 }
 
 fn secret_value_error(v: str) -> bool {
+    // Oversize values are unscannable within bounded work:
+    // refuse rather than publish unscanned (fail-closed).
+    if v.len() > 65536 { return true }
     cred_scan(v, 0)
 }
 
@@ -1604,12 +1839,29 @@ fn is_safe_copy_source(src: str) -> bool {
             }
         }
         for suffix in [".pem", ".key", ".p12", ".pfx", ".keystore",
-            ".jks", ".kdbx"] {
+            ".jks", ".kdbx", ".tfstate", ".tfvars", ".keytab",
+            ".pgpass", ".htpasswd", ".env"] {
             if lower.ends_with(suffix) { return false }
         }
         if lower.contains("secret") || lower.contains("credential")
-            || lower.contains("password") || lower.contains("passwd") {
+            || lower.contains("password") || lower.contains("passwd")
+            || lower.contains(".env.") || lower == "kubeconfig"
+            || lower == ".kubeconfig" || lower == ".git-credentials"
+            || lower.starts_with("service-account")
+            || lower.starts_with("service_account") {
             return false
+        }
+        // Stem-aware (audit DEPLOY-09): token.txt, auth.json,
+        // session.cookie are refused; author.txt / tokenizer.py
+        // are not (whole stem, not substring).
+        for stem in lower.replace(".", "_").replace("-", "_").split("_") {
+            if stem == "token" || stem == "auth" || stem == "apikey"
+                || stem == "session" || stem == "cookie"
+                || stem == "jwt" || stem == "bearer"
+                || stem == "private" || stem == "wallet"
+                || stem == "seed" || stem == "mnemonic" {
+                return false
+            }
         }
     }
     true
@@ -1786,7 +2038,10 @@ pub fn dockerfile(m: Manifest) -> Result<str, str> {
     if !m.cmd.is_empty() {
         out.push_str("CMD ${json_str_array(m.cmd)}\n")
     }
-    .Ok(out.to_str() ?? "")
+    match try out.to_str() {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("dockerfile rendering produced invalid UTF-8"),
+    }
 }
 
 pub fn dockerignore() -> str {
@@ -1900,7 +2155,10 @@ pub fn oci_config_json(m: Manifest) -> Result<str, str> {
         out.push_str("  ]\n")
     }
     out.push_str("}\n")
-    .Ok(out.to_str() ?? "")
+    match try out.to_str() {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("oci config rendering produced invalid UTF-8"),
+    }
 }
 
 // ---------- manifest validation ----------
@@ -1938,24 +2196,26 @@ fn looks_secret(name: str) -> bool {
         || upper.ends_with("_DSN") || upper == "DSN" {
         return true
     }
-    for token in upper.split("_") {
+    // Bare KEY token is secret unless it is the final token of an
+    // exact *_PUBLIC_KEY name (audit DEPLOY-04): NOTPUBLIC_KEY and
+    // PUBLICITY_KEY merely contain the substring PUBLIC and stay
+    // secret; SIGNING_PUBLIC_KEY is exempt.
+    let normalized = upper.replace(".", "_").replace("-", "_")
+    let public_key = normalized == "PUBLIC_KEY"
+        || normalized.ends_with("_PUBLIC_KEY")
+    let tokens = normalized.split("_")
+    let idx: u64 = 0
+    loop {
+        if idx >= tokens.len() { break }
+        let token = tokens[idx]
         if token == "PWD" || token == "PASS" || token == "AUTH"
             || token == "DSN" || token == "PRIVATE" {
             return true
         }
-        if token == "KEY" && !upper.contains("PUBLIC") {
+        if token == "KEY" && !(public_key && idx + 1 == tokens.len()) {
             return true
         }
-    }
-    // Label keys use dots/dashes instead of underscores.
-    for token in upper.replace(".", "_").replace("-", "_").split("_") {
-        if token == "PWD" || token == "PASS" || token == "AUTH"
-            || token == "DSN" || token == "PRIVATE" {
-            return true
-        }
-        if token == "KEY" && !upper.contains("PUBLIC") {
-            return true
-        }
+        idx = idx + 1
     }
     false
 }
@@ -1969,7 +2229,7 @@ fn ascii_upper(s: str) -> str {
         if is_lower(b) { buf.push_byte(b - 32) } else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? s.clone()
+    bytes_str(buf, s)
 }
 
 fn is_label_key(s: str) -> bool {
@@ -2076,8 +2336,23 @@ fn is_safe_dest_path(path: str) -> bool {
     let lower = ascii_lower(path)
     for prefix in ["/etc", "/proc", "/sys", "/dev", "/root", "/boot",
         "/bin", "/sbin", "/lib", "/lib64", "/usr/bin", "/usr/sbin",
-        "/usr/lib", "/usr/lib64", "/run", "/var/run"] {
+        "/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/sbin",
+        "/usr/local/etc", "/run", "/var/run", "/var/lib", "/var/spool",
+        "/var/log", "/var/cache", "/var/lock"] {
         if lower == prefix || lower.starts_with("${prefix}/") {
+            return false
+        }
+    }
+    // Sensitive components anywhere (audit DEPLOY-09):
+    // /home/app/.ssh/authorized_keys, CA trust stores, cron and
+    // systemd units, sudoers -- never a legitimate COPY dest.
+    for part in lower.split("/") {
+        if part == ".ssh" || part == ".gnupg" || part == ".aws"
+            || part == ".kube" || part == "authorized_keys"
+            || part == "ca-certificates" || part == "cron"
+            || part == "crontab" || part == "cron.d"
+            || part == "systemd" || part == "sudoers"
+            || part == "sudoers.d" {
             return false
         }
     }
@@ -2109,12 +2384,14 @@ fn is_revision_id(v: str) -> bool {
 }
 
 fn is_source_uri(v: str) -> bool {
-    // No userinfo (host check below), and no query/fragment raw
-    // or percent-encoded: the source label is published with the
-    // image, so "?token=..." / "#token" / "%23token" have no
-    // place in it.
+    // No userinfo, and no query/fragment raw or percent-encoded:
+    // the source label is published with the image, so
+    // "?token=<redacted>" / "#token" / "%23token" have no place in it.
+    // Port must be a real port and the path an ASCII URL path
+    // (audit DEPLOY-10): :99999/:abc/:0 and quotes/$/<script>
+    // in the path used to pass.
     let lower_v = ascii_lower(v)
-    if !v.starts_with("https://") || v.len() <= 8 || v.contains(" ")
+    if !lower_v.starts_with("https://") || v.len() <= 8 || v.contains(" ")
         || has_control(v) || has_unicode_line_sep(v) || v.contains("\\")
         || v.contains("?") || v.contains("#")
         || lower_v.contains("%3f") || lower_v.contains("%23")
@@ -2122,9 +2399,43 @@ fn is_source_uri(v: str) -> bool {
         return false
     }
     let rest = v[8..v.len()].clone()
-    let host = rest.split("/")[0].clone()
-    if host.contains("@") { return false }
-    is_hostname(host.split(":")[0])
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    if authority.contains("@") || authority.is_empty() { return false }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? authority.len()
+        if close >= authority.len() || !is_ipv6(authority[1..close]) { return false }
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != 58 { return false }
+            if !is_valid_port_text(authority[close + 2..authority.len()]) { return false }
+        }
+    } else {
+        let host = authority.split(":")[0]
+        if !is_hostname(ascii_lower(host)) { return false }
+        if authority.contains(":") {
+            if !is_valid_port_text(authority[host.len() + 1..authority.len()]) { return false }
+        }
+    }
+    if slash >= rest.len() { return true }
+    let path = rest[slash..rest.len()]
+    let i: u64 = 0
+    loop {
+        if i >= path.len() { break }
+        let b = path.byte(i)
+        if b == 37 {
+            if i + 2 >= path.len() || cred_hex_value(path.byte(i + 1)) < 0
+                || cred_hex_value(path.byte(i + 2)) < 0 { return false }
+            i = i + 3
+            continue
+        }
+        let ok = is_alnum(b) || b == 47 || b == 45 || b == 46 || b == 95
+            || b == 126 || b == 33 || b == 36 || b == 38 || b == 39
+            || b == 40 || b == 41 || b == 42 || b == 43 || b == 44
+            || b == 59 || b == 61 || b == 58 || b == 64
+        if !ok { return false }
+        i = i + 1
+    }
+    true
 }
 
 // Strict UTC RFC 3339 "YYYY-MM-DDTHH:MM:SSZ" naming a real date.
@@ -2519,18 +2830,96 @@ fn rollback_plan_inner(m: Manifest, current_image: str, previous_image: str, str
     })
 }
 
+// Markdown/HTML escape for plan fields (audit DEPLOY-01):
+// RollbackPlan fields are public, so a hand-built plan must not
+// break out of its code fence or inject raw HTML into a dashboard
+// that renders this Markdown. Newlines collapse to spaces inline.
+fn md_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 10 || b == 13 {
+            buf.push_byte(32)
+        } else if b == 38 {
+            buf.push_str("&amp;")
+        } else if b == 60 {
+            buf.push_str("&lt;")
+        } else if b == 62 {
+            buf.push_str("&gt;")
+        } else if b == 92 || b == 96 || b == 42 || b == 95
+            || b == 91 || b == 93 || b == 40 || b == 41
+            || b == 35 || b == 124 || b == 123 || b == 125 {
+            buf.push_byte(92)
+            buf.push_byte(b)
+        } else if b < 32 || b == 127 {
+            buf.push_byte(32)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    bytes_str(buf, "invalid")
+}
+
+// Code-span content: backticks/newlines/HTML cannot close the span.
+fn md_code_span(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 96 || b == 10 || b == 13 || b < 32 || b == 127 {
+            buf.push_byte(32)
+        } else if b == 38 {
+            buf.push_str("&amp;")
+        } else if b == 60 {
+            buf.push_str("&lt;")
+        } else if b == 62 {
+            buf.push_str("&gt;")
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    bytes_str(buf, "invalid")
+}
+
 pub fn render_rollback_plan(plan: RollbackPlan) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("# Rollback plan: ${plan.app} (${plan.strategy})\n\n")
-    out.push_str("- From: `${plan.from_image}`\n")
-    out.push_str("- To: `${plan.to_image}`\n")
-    out.push_str("- Health gate: ${plan.health_url}\n\n")
+    out.push_str("# Rollback plan: ${md_escape(plan.app)} (${md_escape(plan.strategy)})\n\n")
+    out.push_str("- From: `${md_code_span(plan.from_image)}`\n")
+    out.push_str("- To: `${md_code_span(plan.to_image)}`\n")
+    out.push_str("- Health gate: ${md_escape(plan.health_url)}\n\n")
     for step in plan.steps {
-        out.push_str("${step.order}. **${step.title}** (timeout ${step.timeout_s}s)\n")
-        out.push_str("   ```bash\n   ${step.command}\n   ```\n")
-        out.push_str("   Verify: ${step.verify}\n")
+        // Fence longer than any backtick run in the command, so
+        // the command cannot close its own fence; command lines
+        // are indented inside the list item.
+        let longest: u64 = 0
+        let run: u64 = 0
+        let ci: u64 = 0
+        loop {
+            if ci >= step.command.len() { break }
+            if step.command.byte(ci) == 96 {
+                run = run + 1
+                if run > longest { longest = run }
+            } else {
+                run = 0
+            }
+            ci = ci + 1
+        }
+        let fence = "```"
+        loop {
+            if fence.len() > longest { break }
+            fence.push("`")
+        }
+        let command = step.command.replace("\r\n", "\n").replace("\n", "\n   ")
+        out.push_str("${step.order}. **${md_escape(step.title)}** (timeout ${step.timeout_s}s)\n")
+        out.push_str("   ${fence}bash\n   ${command}\n   ${fence}\n")
+        out.push_str("   Verify: ${md_escape(step.verify)}\n")
     }
-    out.to_str() ?? ""
+    bytes_str(out, "# Rollback plan unavailable (invalid UTF-8)\n")
 }
 
 // ---------- manifest JSON ----------
@@ -2665,10 +3054,13 @@ fn JsonParser.parse_string(mut p: JsonParser) -> str {
         }
     }
     let text = (try buf.to_str()).ok()
-    if text is .None && p.error.is_empty() {
-        p.error = "invalid utf-8 in string"
+    match text {
+        .Some(v) => v,
+        .None => {
+            if p.error.is_empty() { p.error = "invalid utf-8 in string" }
+            ""
+        },
     }
-    text ?? ""
 }
 
 fn JsonParser.parse_value(mut p: JsonParser, depth: u64) -> Json {
@@ -2944,7 +3336,37 @@ fn map_json(m: Map<str, str>) -> str {
     "{${std.text.join(parts, ", ")}}"
 }
 
-pub fn manifest_to_json(m: Manifest) -> str {
+// Serializing a manifest publishes every env/label/arg value in
+// it, so refuse credential-shaped literals instead of emitting
+// them raw for a caller to log or upload (audit DEPLOY-11).
+pub fn manifest_to_json(m: Manifest) -> Result<str, str> {
+    for k in sorted_keys(m.env) {
+        let v = m.env.lookup(k) ?? ""
+        if (looks_secret(k) && !v.is_empty()) || secret_value_error(v) {
+            return .Err("env.${k} holds a literal secret; refusing to serialize (use secret_refs)")
+        }
+    }
+    for k in sorted_keys(m.labels) {
+        let v = m.labels.lookup(k) ?? ""
+        if (looks_secret(k) && !v.is_empty()) || secret_value_error(v) {
+            return .Err("label ${k} holds a literal secret; refusing to serialize")
+        }
+    }
+    if args_secret_error(m.entrypoint) || args_secret_error(m.cmd)
+        || args_secret_error(m.health.command) {
+        return .Err("entrypoint/cmd/health command holds a credential-shaped literal; refusing to serialize")
+    }
+    if !m.health.path.is_empty() && secret_value_error(m.health.path) {
+        return .Err("health.path holds a credential-shaped literal; refusing to serialize")
+    }
+    for ref in m.secret_refs {
+        if looks_like_credential_value(ref) {
+            return .Err("secret_refs holds a literal credential; refusing to serialize")
+        }
+    }
+    if !m.source.is_empty() && secret_value_error(m.source) {
+        return .Err("source holds a credential-shaped literal; refusing to serialize")
+    }
     let out = std.bytes.Bytes.new()
     out.push_str("{\n")
     out.push_str("  \"schema_version\": ${m.schema_version},\n")
@@ -2976,5 +3398,8 @@ pub fn manifest_to_json(m: Manifest) -> str {
     out.push_str("  \"source\": ${json_str(m.source)},\n")
     out.push_str("  \"version\": ${json_str(m.version)}\n")
     out.push_str("}\n")
-    out.to_str() ?? ""
+    match try out.to_str() {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("manifest rendering produced invalid UTF-8"),
+    }
 }

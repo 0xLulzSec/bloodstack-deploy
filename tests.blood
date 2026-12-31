@@ -38,7 +38,7 @@ test "slugify normalizes branch names" {
 test "short hash is deterministic and distinct" {
     assert short_hash("shop-api") == short_hash("shop-api")
     assert short_hash("shop-api") != short_hash("shop-apj")
-    assert short_hash("").len() == 8
+    assert short_hash("").len() == 16
 }
 
 test "preview env naming with pr and domain" {
@@ -364,7 +364,7 @@ test "rollback refuses unsafe targets" {
 test "manifest json round trip" {
     let m = sample()
     m.env.insert("GREETING", "hi \"there\"")
-    let text = manifest_to_json(m)
+    let text = ok_text(manifest_to_json(m))
     let back = match parse_manifest_json(text) {
         .Ok(v) => v,
         .Err(msg) => { assert false; Manifest.new(msg, "app:v1") },
@@ -572,7 +572,7 @@ test "negative: manifest json schema and explicit empties" {
         .Err(msg) => { assert false; Manifest.new(msg, "app:v1") },
     }
     assert v1.schema_version == 1
-    assert manifest_to_json(v1).contains("\"schema_version\": 1")
+    assert ok_text(manifest_to_json(v1)).contains("\"schema_version\": 1")
     // Explicitly empty entrypoint is an error, not a silent default.
     assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"entrypoint\": []}") is .Err(_)
     assert parse_manifest_json("{\"app\": \"api\", \"image\": \"api:v1\", \"health\": {\"command\": []}}") is .Err(_)
@@ -872,7 +872,7 @@ test "negative: entrypoint cmd and user flag group zero" {
 fn r2_utf8(bs: Vec<u8>) -> str {
     let buf = std.bytes.Bytes.new()
     for b in bs { buf.push_byte(b) }
-    buf.to_str() ?? ""
+    match try buf.to_str() { .Ok(v) => v, .Err(_) => "!" }
 }
 
 fn r2_tok() -> str {
@@ -1143,4 +1143,284 @@ test "negative audit: uid gid above 32 bit refused" {
     let ok = sample()
     ok.user = "65534:65534"
     assert dockerfile(ok) is .Ok(_)
+}
+
+// ---------- audit 2026-12-31 adversarial regressions ----------
+
+fn audit_b64(s: str) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b0 = s.byte(i).to_u64()
+        let b1 = if i + 1 < s.len() { s.byte(i + 1).to_u64() } else { 0 }
+        let b2 = if i + 2 < s.len() { s.byte(i + 2).to_u64() } else { 0 }
+        buf.push_byte(alpha.byte(b0 / 4))
+        buf.push_byte(alpha.byte((b0 % 4) * 16 + b1 / 16))
+        if i + 1 < s.len() {
+            buf.push_byte(alpha.byte((b1 % 16) * 4 + b2 / 64))
+        } else {
+            buf.push_byte(61)
+        }
+        if i + 2 < s.len() {
+            buf.push_byte(alpha.byte(b2 % 64))
+        } else {
+            buf.push_byte(61)
+        }
+        i = i + 3
+    }
+    match try buf.to_str() { .Ok(v) => v, .Err(_) => "!" }
+}
+
+test "audit01: health path svg and rollback fence breakout refused/escaped" {
+    let evil = Healthcheck.http("/<svg/onload=alert(1)>", 0)
+    assert codes(validate_healthcheck(evil)).contains("health.path")
+    let m = sample()
+    m.health = evil
+    assert dockerfile(m) is .Err(_)
+    assert rollback_plan(m, "app@${digest_a()}", "app@${digest_b()}", "canary") is .Err(_)
+    for bad_path in ["/healthz\"x", "/healthz'x", "/healthz(x)", "/healthz|x",
+        "/healthz^", "/healthz{", "/healthz\\x", "/healthz%zz", "/../etc"] {
+        assert codes(validate_healthcheck(Healthcheck.http(bad_path.clone(), 0))).contains("health.path")
+    }
+    assert validate_healthcheck(Healthcheck.http("/ready?x=1&y=2", 0)).is_empty()
+    // Hand-built plan: public fields cannot inject raw HTML or
+    // close the code fence.
+    let steps = Vec.new<RollbackStep>()
+    steps.push(RollbackStep {
+        order: 1,
+        title: "<svg onload=alert(1)>".clone(),
+        command: "echo hi\n```\n<script>alert(1)</script>".clone(),
+        verify: "<svg onload=alert(2)> **bold**".clone(),
+        timeout_s: 60,
+    })
+    let plan = RollbackPlan {
+        app: "<svg onload=alert(3)>".clone(),
+        from_image: "app`x".clone(),
+        to_image: "app@${digest_b()}".clone(),
+        strategy: "canary".clone(),
+        health_url: "https://example.com/<svg/onload=alert(1)>".clone(),
+        steps: steps,
+    }
+    let text = render_rollback_plan(plan)
+    assert !text.contains("<svg")
+    assert !text.contains("**bold**")
+    assert text.contains("&lt;svg")
+    assert text.contains("````bash")
+}
+
+test "audit02: invalid utf8 prefix does not blind generic scan" {
+    for v in ["%C0%AFpassword=hunter2secret", "%ED%A0%80token=hunter2secret",
+        "%F4%90%80%80password = hunter2secret"] {
+        let m = sample()
+        m.env.insert("HINT", v.clone())
+        assert dockerfile(m) is .Err(_)
+        assert oci_config_json(m) is .Err(_)
+    }
+}
+
+test "audit03: spaced assignment bypass refused" {
+    for v in ["password = hunter2secret", "password: hunter2secret",
+        "password= hunter2secret", "password =hunter2secret",
+        "--token = hunter2secret", "\"password\" : \"hunter2secret\"",
+        "note; password := hunter2secret"] {
+        let m = sample()
+        m.env.insert("HINT", v.clone())
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("env.secret_literal")
+    }
+    for v in ["auth = enabled", "token = refresh", "mode = production"] {
+        let m = sample()
+        m.env.insert("HINT", v.clone())
+        assert dockerfile(m) is .Ok(_)
+    }
+}
+
+test "audit04: PUBLIC substring does not exempt secret key names" {
+    for name in ["NOTPUBLIC_KEY", "PUBLICITY_KEY", "MY_PUBLIC_KEY_BACKUP"] {
+        let m = sample()
+        m.env.insert(name.clone(), "hunter2secret")
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("env.secret_literal")
+    }
+    let hint = sample()
+    hint.env.insert("HINT", "notpublic_key=hunter2secret")
+    assert dockerfile(hint) is .Err(_)
+    let ok = sample()
+    ok.env.insert("SIGNING_PUBLIC_KEY", "ssh-ed25519 AAAA")
+    ok.env.insert("HINT", "public_key=ssh-ed25519")
+    assert dockerfile(ok) is .Ok(_)
+    assert validate_manifest(ok, true).is_empty()
+}
+
+test "audit05: placeholder prefix does not exempt literal secret" {
+    for v in ["token=${"$"}\u{7b}hunter2secret}", "token={{hunter2secret}}",
+        "token=<hunter2secret>", "token=${"$"}hunter2secret"] {
+        let m = sample()
+        m.env.insert("HINT", v.clone())
+        assert dockerfile(m) is .Err(_)
+    }
+    let ok1 = sample()
+    ok1.env.insert("HINT", "token=${"$"}\u{7b}TOKEN}")
+    assert dockerfile(ok1) is .Ok(_)
+    let ok2 = sample()
+    ok2.env.insert("HINT", "token={{ .Values.token }}")
+    assert dockerfile(ok2) is .Ok(_)
+    let ok3 = sample()
+    ok3.env.insert("HINT", "token=<YOUR_TOKEN>")
+    assert dockerfile(ok3) is .Ok(_)
+    let ok4 = sample()
+    ok4.env.insert("HINT", "token=${"$"}TOKEN")
+    assert dockerfile(ok4) is .Ok(_)
+}
+
+test "audit06: encoded scan depth and size bypass refused" {
+    let tok = r2_tok()
+    let triple = audit_b64(audit_b64(audit_b64(tok)))
+    let m = sample()
+    m.env.insert("HINT", triple)
+    assert dockerfile(m) is .Err(_)
+    // Run longer than the old 8192 cap, credential inside.
+    let filler = ""
+    let i: u64 = 0
+    loop {
+        if i >= 7000 { break }
+        filler.push("x")
+        i = i + 1
+    }
+    let big_run = sample()
+    big_run.env.insert("HINT", audit_b64("${filler}${tok}"))
+    assert dockerfile(big_run) is .Err(_)
+    // Whole value longer than the old 16384 cap.
+    let words = ""
+    let j: u64 = 0
+    loop {
+        if j >= 3400 { break }
+        words.push("word ")
+        j = j + 1
+    }
+    let big_norm = sample()
+    big_norm.env.insert("HINT", "${words}${audit_b64(tok)}")
+    assert dockerfile(big_norm) is .Err(_)
+    // Oversize unscannable value is refused, not published.
+    let huge = ""
+    let k: u64 = 0
+    loop {
+        if k >= 70000 { break }
+        huge.push("y")
+        k = k + 1
+    }
+    let over = sample()
+    over.env.insert("HINT", huge)
+    assert dockerfile(over) is .Err(_)
+}
+
+test "audit07: basic scan is not quadratic and still catches auth" {
+    let repeated = ""
+    let i: u64 = 0
+    loop {
+        if i >= 800 { break }
+        repeated.push("basic aaaaaaaa ")
+        i = i + 1
+    }
+    let m = sample()
+    m.env.insert("HINT", repeated)
+    assert dockerfile(m) is .Ok(_)
+    let auth = sample()
+    auth.env.insert("HINT", "Authorization: Basic dXNlcjpodW50ZXIycGFzcw==")
+    assert dockerfile(auth) is .Err(_)
+}
+
+test "audit08: preview identity hash is 64 bit" {
+    assert short_hash("shop-api").len() == 16
+    assert short_hash("").len() == 16
+    let p = match preview_env("shop-api", "feat/x", 1, "preview.example.com") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; Preview { app: "".clone(), branch: "".clone(), pr: 0, slug: "".clone(), env_name: "".clone(), namespace_name: "".clone(), hostname: "".clone(), url: "".clone(), image_tag: "".clone() } },
+    }
+    // env_name ends with the full 16-hex identity hash.
+    let suffix = p.env_name[p.env_name.len() - 16..p.env_name.len()]
+    let i: u64 = 0
+    loop {
+        if i >= suffix.len() { break }
+        let b = suffix.byte(i)
+        assert is_digit(b) || (b >= 97 && b <= 102)
+        i = i + 1
+    }
+    assert p.image_tag.ends_with(suffix.clone())
+}
+
+test "audit09: copy denylists cover token/auth/env and sensitive dests" {
+    for src in ["token.txt", "auth.json", "service-account.json",
+        "prod.env", "config/session.cookie", "terraform.tfstate",
+        "kubeconfig", "api_token.json"] {
+        let m = sample()
+        m.extra_copies.push("${src}:/app/x")
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("extra_copies.entry")
+    }
+    for dst in ["/home/app/.ssh/authorized_keys",
+        "/usr/local/share/ca-certificates/evil.crt",
+        "/var/lib/app/data", "/usr/share/ca-certificates/evil.crt",
+        "/home/app/.gnupg/key", "/var/spool/cron/root"] {
+        let m = sample()
+        m.extra_copies.push("assets:${dst}")
+        assert dockerfile(m) is .Err(_)
+    }
+    for src in ["author.txt", "tokenizer.py", "assets/logo.png"] {
+        let m = sample()
+        m.extra_copies.push("${src}:/app/x")
+        assert dockerfile(m) is .Ok(_)
+    }
+    let ok = sample()
+    ok.extra_copies.push("assets:/usr/local/share/assets")
+    assert dockerfile(ok) is .Ok(_)
+}
+
+test "audit10: source uri port/path and image registry forms" {
+    for bad_source in ["https://example.com:99999/repo",
+        "https://example.com:abc/repo", "https://example.com:0/repo",
+        "https://example.com/repo\"x", "https://example.com/<script>",
+        "https://example.com/repo|id"] {
+        let m = sample()
+        m.source = bad_source.clone()
+        assert dockerfile(m) is .Err(_)
+        assert codes(validate_manifest(m, true)).contains("source.uri")
+    }
+    for good_source in ["https://EXAMPLE.com:8443/repo",
+        "https://example.com/team/repo.git"] {
+        let m = sample()
+        m.source = good_source.clone()
+        assert dockerfile(m) is .Ok(_)
+    }
+    assert is_image_ref("[::1]:5000/repo:v1")
+    assert is_image_ref("[::1]/repo")
+    assert is_image_ref("[2001:db8::1]:5000/team/app@${digest_a()}")
+    assert is_image_ref("REGISTRY.EXAMPLE.COM/team/app:v1")
+    assert !is_image_ref("[::1]:99999/repo")
+    assert !is_image_ref("[gggg::1]/repo")
+    assert !is_image_ref("[::1]5000/repo")
+    assert !is_image_ref("REGISTRY.EXAMPLE.COM/Team/app:v1")
+}
+
+test "audit11: oci labels and manifest json do not leak secrets" {
+    let m = sample()
+    m.labels.insert("example.com/token", "hunter2secret")
+    m.labels.insert("team", "platform")
+    m.app = "<svg onload=alert(1)>"
+    let labels = oci_labels(m)
+    assert (labels.lookup("example.com/token") ?? "") == ""
+    assert (labels.lookup("team") ?? "") == "platform"
+    assert (labels.lookup("org.opencontainers.image.title") ?? "") == ""
+    let secret_env = sample()
+    secret_env.env.insert("DATABASE_PASSWORD", "hunter2secret")
+    assert manifest_to_json(secret_env) is .Err(_)
+    let secret_label = sample()
+    secret_label.labels.insert("note", "password=hunter2secret")
+    assert manifest_to_json(secret_label) is .Err(_)
+    let secret_arg = sample()
+    secret_arg.entrypoint.push("--token=hunter2secret")
+    assert manifest_to_json(secret_arg) is .Err(_)
+    assert manifest_to_json(sample()) is .Ok(_)
 }

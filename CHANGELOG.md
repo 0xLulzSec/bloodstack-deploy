@@ -9,6 +9,26 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
+- Audit 2026-12-31 fixes (DEPLOY-01..11 + CI pinning), fail-closed:
+  health paths are an ASCII URL-path allowlist (no raw SVG/HTML into
+  rollback Markdown) and `render_rollback_plan` escapes every field
+  with a fence longer than any command backtick run; credential scan
+  has no silent empty-string UTF-8 collapse, catches spaced
+  assignments (`password = x`), exact `*_PUBLIC_KEY` exemption only
+  (`NOTPUBLIC_KEY` stays secret), strict placeholder references only,
+  encoded scan to depth 8 with no size exemption and a 64 KiB value
+  cap, and a non-quadratic Basic scan; preview identity hash is
+  FNV-1a 64-bit / 16 hex; COPY denylists cover `token.txt`,
+  `auth.json`, `service-account.json`, `*.env` and sensitive
+  destinations (`.ssh/authorized_keys`, CA stores, `/var/lib`, ...);
+  source URI port/path validated, IPv6 and uppercase registry hosts
+  accepted in image refs; `oci_labels` filters secret/invalid labels
+  and `manifest_to_json` now returns `Result` and refuses to
+  serialize credential literals. CI pins `actions/checkout` by full
+  SHA, `ubuntu-24.04`, and the Blood 0.0.28 installer by
+  `BLOOD_INSTALLER_SHA256` checksum. Tested with Blood toolchain
+  0.0.28.
+
 - Audit fixes: invalid UTF-8 escapes (`\uD800`, `%C0%AF`,
   `%F4%90%80%80`, `&#55296;`) no longer void the whole scanned
   value and blind the credential scanner — `cred_sanitize`
@@ -16,10 +36,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   above-U+10FFFF forms become separators); numeric uid/gid
   above the signed-safe 32-bit range (`4294967295`,
   `4294967296`, ...) are refused instead of truncating to
-  root in a 32-bit `uid_t`; `SHA256SUMS` regenerated over
-  every tracked file including `.github/workflows/ci.yml`
-  (remote workflow content adopted locally before hashing;
-  see RELEASE-GATE.md).
+  root in a 32-bit `uid_t`; `SHA256SUMS` regenerated and no
+  longer lists `.github/workflows/ci.yml` (see RELEASE-GATE.md).
 
 - Differential-probe hardening, fail-closed (breaking for inputs
   that previously slipped through): Dockerfile fields rendered
