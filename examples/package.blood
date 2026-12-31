@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_deploy; not part of the library.
+Package {
+    name: "bloodstack_deploy_example"
+    version: "0.1.0"
+    entry: "bloodstack_deploy.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_deploy", source: .Path { path: ".." }, caps: [] }
+    ]
+}
