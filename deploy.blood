@@ -2,10 +2,13 @@ namespace bloodstack_deploy
 
 // bloodstack-deploy: preview deploy tooling in pure Blood Lang.
 //
-// Everything here is a pure function from values to text or issues:
-// no filesystem, network, registry, or orchestrator access. The caller
-// owns building the image, pushing it, and applying the generated
-// Dockerfile / OCI config / rollback steps with its own tooling.
+// The renderers/validators here are pure functions from values to
+// text or issues. executor.blood adds the real local deploy: it
+// stages rendered artifacts under a local root, switches a CURRENT
+// pointer atomically, can roll that pointer back, and can gate the
+// switch on a real loopback HTTP health probe. Neither part builds
+// or pushes images, starts processes, or talks to a registry or
+// orchestrator; the caller owns those steps (see README Limits).
 //
 // Covered:
 //   * preview environment naming (DNS-safe, collision-resistant)
@@ -1040,6 +1043,29 @@ fn cred_decode_escapes(s: str) -> str {
                 decoded = true
             }
         }
+        if !decoded && b == 92 && i + 2 < s.len() && s.byte(i + 1) == 117
+            && s.byte(i + 2) == 123 {
+            // \u{XXXXXX} brace escape (Rust/JS style).
+            let cp: u64 = 0
+            let digits: u64 = 0
+            let j = i + 3
+            loop {
+                if j >= s.len() || digits > 6 { break }
+                let d = cred_hex_value(s.byte(j))
+                if d < 0 { break }
+                cp = cp * 16 + d.to_u64()
+                digits = digits + 1
+                j = j + 1
+            }
+            if digits > 0 && j < s.len() && s.byte(j) == 125
+                && cp < 1114112 {
+                let tmp = std.bytes.Bytes.new()
+                cred_push_utf8(mut tmp, cp)
+                for byte in std.bytes.Bytes.into_vec(tmp) { out.push(byte) }
+                i = j + 1
+                decoded = true
+            }
+        }
         if !decoded && b == 38 && i + 2 < s.len() && s.byte(i + 1) == 35 {
             let j = i + 2
             let hex_mode = j < s.len()
@@ -1077,7 +1103,20 @@ fn cred_decode_escapes(s: str) -> str {
 }
 
 fn cred_is_format_cp(cp: u64) -> bool {
+    // Combining marks (U+0300..U+036F and friends) spliced through
+    // a token ("gh\u{301}p_...") render as the plain letters while
+    // breaking byte matching, exactly like zero-width characters.
     cp == 173 || cp == 847 || cp == 1564 || cp == 1807
+        || (cp >= 768 && cp <= 879) || (cp >= 1155 && cp <= 1161)
+        || (cp >= 1425 && cp <= 1469) || cp == 1471
+        || (cp >= 1473 && cp <= 1474) || (cp >= 1476 && cp <= 1477)
+        || cp == 1479 || (cp >= 1552 && cp <= 1562)
+        || (cp >= 1611 && cp <= 1631) || cp == 1648
+        || (cp >= 1750 && cp <= 1756) || (cp >= 1759 && cp <= 1764)
+        || (cp >= 1767 && cp <= 1768) || (cp >= 1770 && cp <= 1773)
+        || cp == 6158 || cp == 6159 || (cp >= 6832 && cp <= 6911)
+        || (cp >= 7616 && cp <= 7679) || (cp >= 8400 && cp <= 8447)
+        || (cp >= 65056 && cp <= 65071)
         || (cp >= 8203 && cp <= 8207) || (cp >= 8234 && cp <= 8238)
         || (cp >= 8288 && cp <= 8292) || cp == 65279
         || (cp >= 65024 && cp <= 65039) || cp == 4447 || cp == 4448
@@ -1200,9 +1239,60 @@ fn cred_raw_shape(v: str) -> bool {
     }
     for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_",
         "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
-        "xoxs-", "sk_live_", "rk_live_"] {
+        "xoxs-", "sk_live_", "rk_live_", "whsec_",
+        // Modern provider token prefixes. Each is specific enough
+        // that an innocent value carrying it is a credential until
+        // proven otherwise; length-gated prefixes are below.
+        "sk-ant-", "sk-proj-", "pypi-",
+        "dop_v1_", "doo_v1_", "dor_v1_", "xai-", "gsk_",
+        "SG.", "shpat_", "shpca_", "shppa_", "shpss_",
+        "dckr_pat_", "hvs.", "hvb.", "AGE-SECRET-KEY-",
+        "hooks.slack.com/services/", "discord.com/api/webhooks/",
+        "discordapp.com/api/webhooks/", "EAACEdEose0cBA"] {
         if v.contains(prefix) { return true }
     }
+    // Length-gated prefixes: "sk-" alone is a word fragment, but
+    // sk- + 20 token characters is an API key shape; AIza + 35 is
+    // a Google API key; AKIA-style handled below.
+    // hf_/npm_/re_ join the gated list: bare, they are word
+    // fragments ("re_entry_point"); with a long mixed-case/digit
+    // body they are provider tokens. The mixed requirement keeps
+    // "sk-learn-model-training" and similar slugs innocent.
+    for gated in ["sk-", "AIza", "ya29.", "hf_", "npm_", "re_"] {
+        let at = v.find(gated) ?? v.len()
+        if at < v.len() {
+            let body: u64 = 0
+            let mixed = false
+            let j = at + gated.len()
+            loop {
+                if j >= v.len() { break }
+                let b = v.byte(j)
+                if !cred_is_alnum_byte(b) && b != 45 && b != 95 { break }
+                if is_digit(b) || (b >= 65 && b <= 90) { mixed = true }
+                body = body + 1
+                j = j + 1
+            }
+            if body >= 20 && mixed { return true }
+        }
+    }
+    // Telegram bot token: <digits>:AA<33 token chars>.
+    if v.contains(":AA") {
+        let at = v.find(":AA") ?? 0
+        if at >= 5 {
+            let digits_ok = true
+            let j: u64 = 0
+            loop {
+                if j >= at { break }
+                if !is_digit(v.byte(j)) { digits_ok = false }
+                j = j + 1
+            }
+            if digits_ok && v.len() - at >= 30 { return true }
+        }
+    }
+    // Generic JWT: three base64url segments, header decoding to
+    // JSON (eyJ...), not only the literal eyJ start the old check
+    // required at position 0.
+    if cred_jwt_shape(v) { return true }
     if ascii_lower(v).contains("bearer ") && v.len() >= 17 {
         return true
     }
@@ -1227,6 +1317,100 @@ fn cred_raw_shape(v: str) -> bool {
             if ok { return true }
         }
         i = i + 1
+    }
+    false
+}
+
+fn cred_jwt_shape(v: str) -> bool {
+    let parts = v.trim().split(".")
+    if parts.len() != 3 { return false }
+    if parts[0].len() < 8 || parts[1].len() < 8 || parts[2].len() < 8 {
+        return false
+    }
+    for part in parts {
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            let b = part.byte(i)
+            if !cred_is_alnum_byte(b) && b != 45 && b != 95 { return false }
+            i = i + 1
+        }
+    }
+    let header = cred_b64_decode(parts[0].clone())
+    header.starts_with("{") && header.contains("\"")
+}
+
+// High-entropy token run: >= 40 chars mixing upper, lower, and
+// digit with many distinct characters and no word structure. Hex
+// digests (one case + digits), UUIDs, and long lowercase slugs do
+// not trip it; a random API token pasted bare does. This is the
+// heuristic floor under the prefix shapes above, not a proof.
+fn cred_entropy_scan(norm: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= norm.len() { break }
+        let b = norm.byte(i)
+        let in_run = cred_is_alnum_byte(b) || b == 43 || b == 47
+            || b == 61 || b == 45 || b == 95
+        if !in_run { i = i + 1; continue }
+        let start = i
+        let upper = false
+        let lower = false
+        let digit = false
+        loop {
+            if i >= norm.len() { break }
+            let rb = norm.byte(i)
+            if !cred_is_alnum_byte(rb) && rb != 43 && rb != 47
+                && rb != 61 && rb != 45 && rb != 95 { break }
+            if rb >= 65 && rb <= 90 { upper = true }
+            if rb >= 97 && rb <= 122 { lower = true }
+            if is_digit(rb) { digit = true }
+            i = i + 1
+        }
+        if i - start >= 40 && upper && lower && digit {
+            // Distinct-character count over the run.
+            let distinct: u64 = 0
+            let a = start
+            loop {
+                if a >= i { break }
+                let seen = false
+                let c = start
+                loop {
+                    if c >= a { break }
+                    if norm.byte(c) == norm.byte(a) { seen = true }
+                    c = c + 1
+                }
+                if !seen { distinct = distinct + 1 }
+                a = a + 1
+            }
+            if distinct >= 24 { return true }
+        }
+    }
+    false
+}
+
+// XML element assignment: <password>hunter2</password> and
+// <api-key>...</api-key> carry the secret as element text, which
+// no key=value scan sees.
+fn cred_xml_scan(norm: str) -> bool {
+    let lower = ascii_lower(norm)
+    let i: u64 = 0
+    loop {
+        if i >= lower.len() { break }
+        if lower.byte(i) != 60 { i = i + 1; continue }
+        let close = lower[i..lower.len()].find(">") ?? lower.len()
+        if close >= lower.len() || close == 0 { break }
+        let tag = lower[i + 1..i + close].trim()
+        if !tag.starts_with("/") && !tag.starts_with("!") && !tag.starts_with("?")
+            && cred_sensitive_key(tag.split(" ")[0]) {
+            let text_start = i + close + 1
+            let end = lower[text_start..lower.len()].find("<") ?? lower.len()
+            if end < lower.len() {
+                let text = norm[text_start..text_start + end].trim()
+                if text.len() >= 3 && !cred_placeholder(text) { return true }
+            }
+        }
+        i = i + close + 1
     }
     false
 }
@@ -1330,7 +1514,13 @@ fn cred_stem_scan(norm: str) -> bool {
 }
 
 fn cred_sensitive_key(raw_key: str) -> bool {
-    let lower = ascii_lower(cred_normalize(raw_key))
+    // Leetspeak keys (p@ssw0rd, t0ken, s3cret) name the same
+    // secret; fold the usual substitutions before matching.
+    let leet = cred_normalize(raw_key)
+        .replace("@", "a").replace("0", "o").replace("1", "i")
+        .replace("3", "e").replace("4", "a").replace("5", "s")
+        .replace("7", "t").replace("$", "s").replace("!", "i")
+    let lower = ascii_lower(leet)
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
@@ -1707,6 +1897,8 @@ fn cred_scan(v: str, depth: u64) -> bool {
     if cred_stem_scan(norm) { return true }
     if cred_assignment_scan(norm) { return true }
     if cred_basic_scan(norm) { return true }
+    if cred_xml_scan(norm) { return true }
+    if cred_entropy_scan(norm) { return true }
     cred_encoded_scan(norm, depth)
 }
 
@@ -1751,19 +1943,67 @@ fn args_secret_error(args: Vec<str>) -> bool {
     false
 }
 
-// Paths rendered unquoted into a Dockerfile must be plain ASCII:
-// a Cyrillic or fullwidth homoglyph in ".env", "secret", "id_rsa",
-// or "/etc" renders identically to the refused name while
-// comparing unequal to every ASCII check.
-fn is_ascii_printable(s: str) -> bool {
+// Paths rendered unquoted into a Dockerfile may be UTF-8 (café,
+// 日本語, a Cyrillic directory name): Docker and the filesystem
+// both carry them. What must not pass is a path that *renders* as
+// a refused name while comparing unequal to it -- a Cyrillic or
+// fullwidth homoglyph in ".env", "secret", "id_rsa", or "/etc".
+// So every structural/denylist check below runs on the normalized
+// form (homoglyphs/fullwidth folded to Latin, as in the credential
+// scan), while the original must itself be clean path text: no
+// spaces or controls (flag smuggling in unquoted COPY/WORKDIR), no
+// format/bidi/combining characters (invisible splicing), no
+// private-use code points (render as anything), no line separators.
+fn path_cp_at(s: str, i: u64) -> (u64, u64) {
+    let b = s.byte(i)
+    if b < 128 { return (b.to_u64(), 1) }
+    let need: u64 = if b >= 240 { 4 } else if b >= 224 { 3 }
+        else if b >= 192 { 2 } else { 1 }
+    if need == 1 || i + need > s.len() { return (0, 1) }
+    let cp: u64 = if need == 2 {
+        (b - 192).to_u64() * 64 + (s.byte(i + 1) - 128).to_u64()
+    } else if need == 3 {
+        (b - 224).to_u64() * 4096
+            + (s.byte(i + 1) - 128).to_u64() * 64
+            + (s.byte(i + 2) - 128).to_u64()
+    } else {
+        (b - 240).to_u64() * 262144
+            + (s.byte(i + 1) - 128).to_u64() * 4096
+            + (s.byte(i + 2) - 128).to_u64() * 64
+            + (s.byte(i + 3) - 128).to_u64()
+    }
+    (cp, need)
+}
+
+fn is_utf8_path_text(s: str) -> bool {
+    if s.is_empty() || s.len() > 4096 { return false }
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
-        let b = s.byte(i)
-        if b < 33 || b > 126 { return false }
-        i = i + 1
+        let pair = path_cp_at(s, i)
+        let cp = pair.0
+        if cp == 0 { return false }
+        if cp < 128 {
+            if cp < 33 || cp > 126 { return false }
+        } else if cred_is_format_cp(cp) || cred_is_space_cp(cp)
+            || cp == 8232 || cp == 8233
+            || (cp >= 57344 && cp <= 63743)
+            || (cp >= 983040 && cp <= 1048573)
+            || (cp >= 1048576 && cp <= 1114109) {
+            return false
+        }
+        i = i + pair.1
     }
     true
+}
+
+// The form every path denylist actually compares: homoglyph and
+// fullwidth letters folded to the Latin they render as, so
+// ".еnv", "ｓecret", and "/еtc" are judged as ".env", "secret",
+// "/etc". A genuinely non-Latin name (café, 日本語) normalizes to
+// itself and is judged on its own components.
+fn path_check_form(s: str) -> str {
+    cred_normalize(s)
 }
 
 fn is_root_part(part: str) -> bool {
@@ -1797,10 +2037,13 @@ fn has_root_group(user: str) -> bool {
 // glob characters (*, ?, [], {} would expand over secret files),
 // no "$" (Dockerfile variable expansion), no ":", and never an
 // env/secret/key file in any case (.ENV, *.pem, id_rsa, ...).
-// ASCII only: a homoglyph ".env" or "id_rsa" must not slip past
-// the name checks by rendering like the refused file.
-fn is_safe_copy_source(src: str) -> bool {
-    if !is_ascii_printable(src) { return false }
+// UTF-8 allowed; a homoglyph ".env" or "id_rsa" must not slip
+// past the name checks by rendering like the refused file, so the
+// checks run on path_check_form(src).
+fn is_safe_copy_source(raw_src: str) -> bool {
+    if !is_utf8_path_text(raw_src) { return false }
+    let src = path_check_form(raw_src)
+    if !is_utf8_path_text(src) { return false }
     if src.is_empty() || src.starts_with("-") || src.starts_with("/")
         || src.contains(" ") || has_control(src) || src.contains("\\")
         || src.contains("$") || src.contains(":") || src.contains("*")
@@ -2309,11 +2552,13 @@ fn is_secret_key(key: str) -> bool {
 // Clean absolute path for unquoted Dockerfile/OCI contexts: no
 // spaces (flag smuggling), no "$" (variable expansion), no
 // backslash or control, no "." or ".." component (traversal such
-// as /usr/../etc), no empty component. ASCII only, so a
-// homoglyph "/etc" or "/app" cannot render as a system path
-// while comparing unequal to one.
-fn is_abs_clean_path(path: str) -> bool {
-    if !is_ascii_printable(path) { return false }
+// as /usr/../etc), no empty component. UTF-8 allowed, judged on
+// the normalized form, so a homoglyph "/etc" is refused as /etc
+// while "/café" and a Cyrillic app directory pass on their merits.
+fn is_abs_clean_path(raw_path: str) -> bool {
+    if !is_utf8_path_text(raw_path) { return false }
+    let path = path_check_form(raw_path)
+    if !is_utf8_path_text(path) { return false }
     if !path.starts_with("/") || path.contains(" ") || has_control(path)
         || path.contains("\\") || path.contains("$")
         || path.contains(";") || path.contains("|") || path.contains("&")
@@ -2333,7 +2578,7 @@ fn is_abs_clean_path(path: str) -> bool {
 // and friends from a manifest is never a legitimate deploy.
 fn is_safe_dest_path(path: str) -> bool {
     if !is_abs_clean_path(path) || path == "/" { return false }
-    let lower = ascii_lower(path)
+    let lower = ascii_lower(path_check_form(path))
     for prefix in ["/etc", "/proc", "/sys", "/dev", "/root", "/boot",
         "/bin", "/sbin", "/lib", "/lib64", "/usr/bin", "/usr/sbin",
         "/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/sbin",

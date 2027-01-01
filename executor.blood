@@ -1,0 +1,808 @@
+namespace bloodstack_deploy
+
+// Real local deploy executor.
+//
+// deploy_local / deploy_local_checked actually deploy: they render
+// the manifest artifacts, stage them as an immutable release
+// directory under <root>/<app>/releases/<release-id>, read every
+// staged file back byte-for-byte, and only then switch the
+// <root>/<app>/CURRENT pointer (atomic rename, exclusive lock),
+// recording the displaced release in PREVIOUS for rollback_local.
+// deploy_local_checked additionally gates the switch on a real
+// loopback HTTP health probe (probe_loopback_health): if nothing
+// healthy answers on 127.0.0.1, CURRENT is left untouched and the
+// call fails. That is the honest boundary of "deploy" here: a
+// local filesystem release switch. Building/pushing images,
+// starting or supervising processes, and orchestrator/registry
+// calls remain the caller's job (README Limits) -- this package
+// has no process or orchestrator capability to do them with, and
+// does not pretend otherwise.
+//
+// Fail-closed rules: validation/rendering happens before any
+// write; a symlinked root/app/releases/release component refuses;
+// a pre-existing release directory is reused only if every file
+// already matches byte-for-byte (never overwritten); pointer
+// files are replaced by rename of a CreateNew temp file, never
+// truncated in place; every failure after staging leaves CURRENT
+// exactly as it was.
+
+pub struct LocalDeploy {
+    pub app: str
+    pub release_id: str
+    pub release_dir: str
+    pub current_file: str
+    pub previous_release: str
+    pub health_status: u64
+    pub files: Vec<str>
+}
+
+fn local_join(a: str, b: str) -> str {
+    if a.ends_with("/") { return "${a}${b}" }
+    "${a}/${b}"
+}
+
+// Existence that refuses on error: permission/I/O failure is not
+// absence, and a deploy decision must never be made on "absent"
+// that was really "cannot tell".
+fn local_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.exists(path)?) }
+    catch { _ => .Err("cannot determine whether ${path} exists, refusing") }
+}
+
+// lstat kind: None when absent, Err when unknowable. Symlinks are
+// reported as Symlink, never followed.
+fn local_kind(path: str) -> Result<Option<std.sys.FileKind>, str>
+    needs { std.sys.Fs }
+{
+    let present = match local_exists(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !present { return .Ok(.None) }
+    try { .Ok(.Some(std.sys.Fs.stat(path)?.kind)) }
+    catch { _ => .Err("cannot stat ${path}, refusing") }
+}
+
+fn local_ensure_dir(path: str, label: str) -> Result<bool, str>
+    needs { std.sys.Fs }
+{
+    let kind = match local_kind(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match kind {
+        .Some(.Dir) => return .Ok(true),
+        .Some(.Symlink) => return .Err("${label} is a symlink, refusing: ${path}"),
+        .Some(_) => return .Err("${label} is not a directory, refusing: ${path}"),
+        .None => (),
+    }
+    let made: bool = try { std.sys.Fs.create_dir(path)?; true }
+        catch { _ => false }
+    if !made {
+        // Lost a creation race: accept only a real directory.
+        let again = match local_kind(path) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.clone()),
+        }
+        match again {
+            .Some(.Dir) => return .Ok(true),
+            _ => return .Err("cannot create ${label} directory: ${path}"),
+        }
+    }
+    .Ok(true)
+}
+
+fn local_sync_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch { _ => false }
+}
+
+// CreateNew write + fsync: a planted symlink/file at the path
+// makes the claim fail; the target is never followed/truncated.
+fn local_write_new(path: str, text: str) -> Result<bool, str>
+    needs { std.sys.Fs }
+{
+    let fd = match try { std.sys.Fs.open(path, .CreateNew)? }
+        catch { _ => return .Err("cannot create file (already exists or is a link?): ${path}") } {
+        v => v,
+    }
+    let ok: bool = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        true
+    } catch { _ => false }
+    let synced = ok && try { std.sys.Fs.sync(fd, .Stable)?; true }
+        catch { _ => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !synced { return .Err("cannot write file durably: ${path}") }
+    .Ok(true)
+}
+
+// Capped NoFollow read of a regular file; invalid UTF-8 is an
+// error, never empty text.
+fn local_read_text(path: str, max_bytes: u64) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    let fd = match try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+        catch { _ => return .Err("cannot read file: ${path}") } {
+        v => v,
+    }
+    let st = match try { std.sys.Fs.stat_fd(fd)? }
+        catch { _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("cannot stat file: ${path}")
+        } } {
+        v => v,
+    }
+    if st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("not a regular file, refusing: ${path}")
+    }
+    if st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("file too large (${st.len} > ${max_bytes} bytes): ${path}")
+    }
+    let buf = std.bytes.Bytes.new()
+    let total: u64 = 0
+    let failed = false
+    loop {
+        let n: u64 = try { std.sys.Fs.read_some(fd, mut buf)? }
+            catch { _ => { failed = true; 0 } }
+        if failed || n == 0 { break }
+        total = total + n
+        if total > max_bytes { failed = true; break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed { return .Err("cannot read file within cap: ${path}") }
+    try { .Ok(buf.to_str()?) }
+    catch { std.Malformed{..} => .Err("file is not valid UTF-8: ${path}") }
+}
+
+fn local_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    // Only ever called on a staging directory this call created;
+    // re-check the kind so a swapped-in symlink/file is unlinked
+    // itself, never followed into a tree delete.
+    let kind = match local_kind(path) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    match kind {
+        .Some(.Dir) => {
+            let _ = try { std.sys.Fs.remove_tree(path)?; true }
+                catch { _ => false }
+        }
+        .Some(_) => {
+            let _ = try { std.sys.Fs.remove(path)?; true }
+                catch { _ => false }
+        }
+        .None => (),
+    }
+}
+
+fn local_hex_digest(data: Vec<u8>) -> str {
+    let digest = std.crypto.sha256(data)
+    let digits = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    for b in digest {
+        buf.push_byte(digits.byte((b >> 4).to_u64()))
+        buf.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    bytes_str(buf, "invalid-release-id")
+}
+
+fn local_is_release_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= id.len() { break }
+        let b = id.byte(i)
+        if !is_digit(b) && !(b >= 97 && b <= 102) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Pointer file content: exactly one release id, optional newline.
+// Anything else is corruption and refuses rather than guessing.
+fn local_read_pointer(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let present = match local_exists(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !present { return .Ok("") }
+    let text = match local_read_text(path, 4096) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let id = text.trim()
+    if !local_is_release_id(id) {
+        return .Err("corrupt deploy pointer (not a release id): ${path}")
+    }
+    .Ok(id.clone())
+}
+
+// Atomic pointer switch: CreateNew temp in the same directory,
+// fsync, rename over the pointer, fsync the directory. A crash
+// leaves either the old or the new pointer, never a torn one.
+fn local_write_pointer(dir: str, name: str, id: str) -> Result<bool, str>
+    needs { std.sys.Fs }
+{
+    if !local_is_release_id(id) {
+        return .Err("refusing to write non-release-id pointer: ${id}")
+    }
+    let seed = std.sys.Fs.temp_seed(name)
+    let tmp = local_join(dir, ".${name}.tmp-${seed.0}-${seed.1}")
+    let written = local_write_new(tmp, "${id}\n")
+    match written {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => (),
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, local_join(dir, name))?
+        true
+    } catch { _ => false }
+    if !renamed {
+        local_remove_tree_quiet(tmp)
+        return .Err("cannot switch deploy pointer ${name} in ${dir}")
+    }
+    if !local_sync_dir(dir) {
+        return .Err("pointer switched but directory sync failed: ${dir}")
+    }
+    .Ok(true)
+}
+
+fn local_lock(app_dir: str) -> Result<std.sys.Fs.Lock, str>
+    needs { std.sys.Fs }
+{
+    // lock_path locks a sentinel beside the given path; refuse a
+    // planted symlink sentinel first so the lock cannot be
+    // redirected onto another file.
+    let sentinel = local_join(app_dir, ".deploy.lock")
+    let kind = match local_kind(sentinel) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match kind {
+        .Some(.File) => (),
+        .None => (),
+        .Some(_) => return .Err("deploy lock sentinel is not a regular file, refusing: ${sentinel}"),
+    }
+    try { .Ok(std.sys.Fs.lock_path(local_join(app_dir, "deploy"), .Exclusive)?) }
+    catch { _ => .Err("cannot take exclusive deploy lock in ${app_dir}") }
+}
+
+fn local_check_root(root: str) -> Result<bool, str> {
+    if !is_safe_dest_path(root) {
+        return .Err("deploy root must be a clean absolute path outside system directories: ${root}")
+    }
+    .Ok(true)
+}
+
+// The artifact set of a release: name -> rendered text, rendered
+// before any filesystem write so a render failure writes nothing.
+fn local_artifacts(m: Manifest) -> Result<Vec<(str, str)>, str> {
+    let df = match dockerfile(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let oci = match oci_config_json(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let manifest_json = match manifest_to_json(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let compose = match compose_healthcheck(m.health, m.binary_path, m.port) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let probes = match k8s_probes(m.health, m.binary_path, m.port) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let out = Vec.new<(str, str)>()
+    out.push(("Dockerfile", df))
+    out.push((".dockerignore", dockerignore()))
+    out.push(("oci-config.json", oci))
+    out.push(("manifest.json", manifest_json))
+    out.push(("compose-healthcheck.yml", compose))
+    out.push(("k8s-probes.yml", probes))
+    .Ok(out)
+}
+
+fn local_release_id(artifacts: Vec<(str, str)>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for pair in artifacts {
+        buf.push_str(pair.0)
+        buf.push_byte(0)
+        buf.push_str(pair.1)
+        buf.push_byte(0)
+    }
+    local_hex_digest(std.bytes.Bytes.into_vec(buf))
+}
+
+// Verify a release directory holds exactly the artifacts,
+// byte-for-byte, as regular files. Used for staging readback, for
+// idempotent reuse of a pre-existing release, and before rollback.
+fn local_verify_release(
+    dir: str, artifacts: Vec<(str, str)>,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let kind = match local_kind(dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match kind {
+        .Some(.Dir) => (),
+        _ => return .Err("release is not a directory, refusing: ${dir}"),
+    }
+    for pair in artifacts {
+        let path = local_join(dir, pair.0)
+        let text = match local_read_text(path, 1048576) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.clone()),
+        }
+        if text != pair.1 {
+            return .Err("release file does not match rendered artifact: ${path}")
+        }
+    }
+    .Ok(true)
+}
+
+// Real loopback health probe: HTTP GET of the manifest health
+// path to 127.0.0.1 only -- no DNS, no hostname, no other address
+// is ever dialed -- with bounded connect and read timeouts.
+// Returns the HTTP status; anything but a parseable response is
+// an error, and callers treat non-2xx as unhealthy.
+pub fn probe_loopback_health(
+    m: Manifest, timeout_ms: u64,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock } {
+    let issues = validate_healthcheck(m.health)
+    if has_errors(issues) { return .Err(format_issues(issues)) }
+    if !m.health.command.is_empty() {
+        return .Err("exec healthcheck cannot be probed over loopback; use an HTTP health path")
+    }
+    let port = if m.health.port == 0 { m.port } else { m.health.port }
+    if port == 0 || port > 65535 {
+        return .Err("health port out of range: ${port}")
+    }
+    if timeout_ms == 0 || timeout_ms > 60000 {
+        return .Err("health probe timeout must be 1..60000 ms: ${timeout_ms}")
+    }
+    let port16: u16 = port.to_u16()
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec {
+        sec: (timeout_ms / 1000).to_i64(),
+        nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
+    })
+    let fd = match try std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port16), timeout) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("loopback health probe cannot connect to 127.0.0.1:${port}"),
+    }
+    let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true }
+        catch { _ => false }
+    if !nb {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("loopback health probe cannot set socket nonblocking")
+    }
+    let request = "GET ${m.health.path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let data = std.bytes.Bytes.from_vec(std.bytes.of_str(request))
+    let offset: u64 = 0
+    let progress_ns = std.sys.Clock.wall().ns
+    loop {
+        if offset >= data.len() { break }
+        let sent: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, data, offset)?)
+        } catch { e => .Err(e) }
+        match sent {
+            .Ok(n) => {
+                if n == 0 {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("loopback health probe send closed early")
+                }
+                offset = offset + n
+                progress_ns = std.sys.Clock.wall().ns
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("loopback health probe send failed")
+                }
+                if (std.sys.Clock.wall().ns - progress_ns) / 1000000
+                    >= timeout_ms.to_i64() {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("loopback health probe send timed out after ${timeout_ms} ms")
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    let buffer = Vec.new<u8>()
+    let read_progress_ns = std.sys.Clock.wall().ns
+    loop {
+        if buffer.len() > 65536 {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("loopback health response exceeds 65536 bytes, refusing")
+        }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut chunk)?)
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+                for b in std.bytes.Bytes.into_vec(chunk) { buffer.push(b) }
+                read_progress_ns = std.sys.Clock.wall().ns
+                // Status line is enough; stop once it is complete.
+                let text = cred_sanitize(buffer.clone())
+                if text.contains("\r\n") || text.contains("\n") { break }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("loopback health probe read failed")
+                }
+                if (std.sys.Clock.wall().ns - read_progress_ns) / 1000000
+                    >= timeout_ms.to_i64() {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("loopback health probe read timed out after ${timeout_ms} ms")
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let text = cred_sanitize(buffer)
+    let first = text.split("\n")[0].trim()
+    let parts = first.split(" ")
+    if parts.len() < 2 || !parts[0].starts_with("HTTP/") {
+        return .Err("loopback health probe got a non-HTTP response")
+    }
+    let status_text = parts[1].trim()
+    if status_text.len() != 3 { return .Err("loopback health probe got a malformed status line") }
+    let status: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 3 { break }
+        let b = status_text.byte(i)
+        if !is_digit(b) { return .Err("loopback health probe got a malformed status code") }
+        status = status * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    .Ok(status)
+}
+
+fn deploy_local_inner(
+    m: Manifest, root: str, production: bool,
+    health_timeout_ms: u64, require_health: bool,
+) -> Result<LocalDeploy, str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    match local_check_root(root) {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => (),
+    }
+    let issues = validate_manifest(m, production)
+    if has_errors(issues) {
+        return .Err("manifest does not validate, nothing deployed:\n${format_issues(issues)}")
+    }
+    let artifacts = match local_artifacts(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("rendering failed, nothing deployed: ${e}"),
+    }
+    let release_id = local_release_id(artifacts.clone())
+    if !local_is_release_id(release_id) {
+        return .Err("internal: release id computation failed, nothing deployed")
+    }
+    // Root must already exist as a real directory: creating a
+    // deploy root implicitly would let a typo'd path silently
+    // become a new deploy target.
+    let root_kind = match local_kind(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match root_kind {
+        .Some(.Dir) => (),
+        .Some(.Symlink) => return .Err("deploy root is a symlink, refusing: ${root}"),
+        _ => return .Err("deploy root does not exist as a directory, refusing: ${root}"),
+    }
+    let app_dir = local_join(root, m.app)
+    match local_ensure_dir(app_dir, "app") {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => (),
+    }
+    let lock = match local_lock(app_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = deploy_local_locked(
+        m, root, app_dir, artifacts, release_id,
+        health_timeout_ms, require_health)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+fn deploy_local_locked(
+    m: Manifest, root: str, app_dir: str,
+    artifacts: Vec<(str, str)>, release_id: str,
+    health_timeout_ms: u64, require_health: bool,
+) -> Result<LocalDeploy, str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let releases_dir = local_join(app_dir, "releases")
+    match local_ensure_dir(releases_dir, "releases") {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => (),
+    }
+    let release_dir = local_join(releases_dir, release_id)
+    let existing = match local_kind(release_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match existing {
+        .Some(.Dir) => {
+            // Idempotent redeploy only when byte-identical; a
+            // differing directory under this id is tampering or a
+            // hash collision and is never overwritten.
+            match local_verify_release(release_dir, artifacts.clone()) {
+                .Err(e) => return .Err("pre-existing release differs, refusing to overwrite: ${e}"),
+                .Ok(_) => (),
+            }
+        }
+        .Some(_) => return .Err("release path exists and is not a directory, refusing: ${release_dir}"),
+        .None => {
+            let seed = std.sys.Fs.temp_seed(m.app)
+            let staging = local_join(releases_dir,
+                ".staging-${release_id}-${seed.0}-${seed.1}")
+            let claimed: bool = try {
+                std.sys.Fs.create_dir(staging)?
+                true
+            } catch { _ => false }
+            if !claimed {
+                return .Err("cannot claim staging directory under ${releases_dir}")
+            }
+            for pair in artifacts {
+                match local_write_new(local_join(staging, pair.0), pair.1) {
+                    .Err(e) => {
+                        local_remove_tree_quiet(staging)
+                        return .Err(e.clone())
+                    }
+                    .Ok(_) => (),
+                }
+            }
+            match local_verify_release(staging, artifacts.clone()) {
+                .Err(e) => {
+                    local_remove_tree_quiet(staging)
+                    return .Err("staging readback failed, nothing deployed: ${e}")
+                }
+                .Ok(_) => (),
+            }
+            if !local_sync_dir(staging) {
+                local_remove_tree_quiet(staging)
+                return .Err("staging directory sync failed, nothing deployed: ${staging}")
+            }
+            // Publish only into absence, re-checked under the lock.
+            let still = match local_kind(release_dir) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    local_remove_tree_quiet(staging)
+                    return .Err(e.clone())
+                }
+            }
+            match still {
+                .None => (),
+                _ => {
+                    local_remove_tree_quiet(staging)
+                    return .Err("release appeared during staging, refusing: ${release_dir}")
+                }
+            }
+            let renamed: bool = try {
+                std.sys.Fs.rename(staging, release_dir)?
+                true
+            } catch { _ => false }
+            if !renamed {
+                local_remove_tree_quiet(staging)
+                return .Err("cannot publish release directory: ${release_dir}")
+            }
+            if !local_sync_dir(releases_dir) {
+                return .Err("release published but releases directory sync failed: ${releases_dir}")
+            }
+            match local_verify_release(release_dir, artifacts.clone()) {
+                .Err(e) => return .Err("published release readback failed, CURRENT untouched: ${e}"),
+                .Ok(_) => (),
+            }
+        }
+    }
+    // Health gate before the switch: an unhealthy (or unreachable)
+    // loopback service leaves CURRENT exactly as it was. The
+    // staged release stays on disk for inspection/retry.
+    let health_status: u64 = 0
+    if require_health {
+        let status = match probe_loopback_health(m, health_timeout_ms) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("health gate failed, CURRENT untouched: ${e}"),
+        }
+        if status < 200 || status > 299 {
+            return .Err("health gate failed with HTTP ${status}, CURRENT untouched")
+        }
+        health_status = status
+    }
+    let current_file = local_join(app_dir, "CURRENT")
+    let previous = match local_read_pointer(current_file) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if previous != release_id {
+        if !previous.is_empty() {
+            match local_write_pointer(app_dir, "PREVIOUS", previous) {
+                .Err(e) => return .Err(e.clone()),
+                .Ok(_) => (),
+            }
+        }
+        match local_write_pointer(app_dir, "CURRENT", release_id) {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(_) => (),
+        }
+    }
+    // Read the pointer back: success is claimed only for the
+    // state actually on disk.
+    let now = match local_read_pointer(current_file) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if now != release_id {
+        return .Err("CURRENT readback mismatch after switch: ${now} != ${release_id}")
+    }
+    let files = Vec.new<str>()
+    for pair in artifacts { files.push(pair.0.clone()) }
+    .Ok(LocalDeploy {
+        app: m.app.clone(),
+        release_id: release_id.clone(),
+        release_dir: release_dir.clone(),
+        current_file: current_file.clone(),
+        previous_release: previous.clone(),
+        health_status: health_status,
+        files: files,
+    })
+}
+
+// Deploy to a local root without a health gate: for first boot,
+// when nothing listens on the health port yet. Prefer
+// deploy_local_checked whenever a service should already answer.
+pub fn deploy_local(
+    m: Manifest, root: str, production: bool,
+) -> Result<LocalDeploy, str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    deploy_local_inner(m, root, production, 0, false)
+}
+
+// Deploy to a local root, gating the CURRENT switch on a real
+// loopback HTTP health probe returning 2xx within timeout_ms.
+pub fn deploy_local_checked(
+    m: Manifest, root: str, production: bool, health_timeout_ms: u64,
+) -> Result<LocalDeploy, str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    deploy_local_inner(m, root, production, health_timeout_ms, true)
+}
+
+// Current release id for app under root, "" when never deployed.
+// Corrupt pointers and symlinked components refuse.
+pub fn current_release(root: str, app: str) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    match local_check_root(root) {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => (),
+    }
+    if !is_dns_label(app) { return .Err("app must be a DNS label: ${app}") }
+    let app_dir = local_join(root, app)
+    let kind = match local_kind(app_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match kind {
+        .None => return .Ok(""),
+        .Some(.Dir) => (),
+        _ => return .Err("app path is not a directory, refusing: ${app_dir}"),
+    }
+    local_read_pointer(local_join(app_dir, "CURRENT"))
+}
+
+// Roll CURRENT back to PREVIOUS (and record the displaced release
+// as the new PREVIOUS, so rollback is itself reversible). The
+// target release must still verify against its own stored
+// manifest artifacts before the switch.
+pub fn rollback_local(root: str, app: str) -> Result<LocalDeploy, str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock }
+{
+    match local_check_root(root) {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => (),
+    }
+    if !is_dns_label(app) { return .Err("app must be a DNS label: ${app}") }
+    let app_dir = local_join(root, app)
+    let kind = match local_kind(app_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match kind {
+        .Some(.Dir) => (),
+        _ => return .Err("app is not deployed under this root: ${app_dir}"),
+    }
+    let lock = match local_lock(app_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = rollback_local_locked(root, app, app_dir)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+fn rollback_local_locked(root: str, app: str, app_dir: str)
+    -> Result<LocalDeploy, str> needs { std.sys.Fs }
+{
+    let current = match local_read_pointer(local_join(app_dir, "CURRENT")) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let previous = match local_read_pointer(local_join(app_dir, "PREVIOUS")) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if previous.is_empty() {
+        return .Err("no previous release recorded for ${app}, nothing to roll back to")
+    }
+    if previous == current {
+        return .Err("previous release equals current for ${app}, refusing no-op rollback")
+    }
+    let release_dir = local_join(local_join(app_dir, "releases"), previous)
+    // Re-derive the artifacts from the stored manifest and verify
+    // the release on disk still matches them exactly; a tampered
+    // or partial release is never rolled back to.
+    let manifest_text = match local_read_text(
+        local_join(release_dir, "manifest.json"), 1048576) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let m = match parse_manifest_json(manifest_text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("stored manifest does not parse, refusing rollback: ${e}"),
+    }
+    if m.app != app {
+        return .Err("stored manifest app ${m.app} != ${app}, refusing rollback")
+    }
+    let artifacts = match local_artifacts(m) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("stored manifest does not render, refusing rollback: ${e}"),
+    }
+    if local_release_id(artifacts.clone()) != previous {
+        return .Err("stored manifest does not hash to the previous release id, refusing rollback")
+    }
+    match local_verify_release(release_dir, artifacts.clone()) {
+        .Err(e) => return .Err("previous release does not verify, refusing rollback: ${e}"),
+        .Ok(_) => (),
+    }
+    if !current.is_empty() {
+        match local_write_pointer(app_dir, "PREVIOUS", current) {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(_) => (),
+        }
+    }
+    match local_write_pointer(app_dir, "CURRENT", previous) {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => (),
+    }
+    let now = match local_read_pointer(local_join(app_dir, "CURRENT")) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if now != previous {
+        return .Err("CURRENT readback mismatch after rollback: ${now} != ${previous}")
+    }
+    let files = Vec.new<str>()
+    for pair in artifacts { files.push(pair.0.clone()) }
+    .Ok(LocalDeploy {
+        app: app.clone(),
+        release_id: previous.clone(),
+        release_dir: release_dir.clone(),
+        current_file: local_join(app_dir, "CURRENT"),
+        previous_release: current.clone(),
+        health_status: 0,
+        files: files,
+    })
+}

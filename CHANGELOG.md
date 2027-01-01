@@ -5,6 +5,48 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
+### Added
+
+- Real local deploy executor (`executor.blood`): `deploy_local` /
+  `deploy_local_checked` validate and render first (no writes on
+  failure), stage an immutable release directory under
+  `<root>/<app>/releases/<id>` with CreateNew files, read every file
+  back byte-for-byte, then switch `<root>/<app>/CURRENT` by atomic
+  rename under an exclusive file lock, recording `PREVIOUS`;
+  `rollback_local` switches back the same way and
+  `current_release` reads the pointer. Symlinked root/app/releases/
+  release components, differing pre-existing releases, and invalid
+  manifests are refused; a failed health gate leaves `CURRENT`
+  untouched. `probe_loopback_health` performs a real HTTP GET to
+  127.0.0.1 only (no DNS, no other host) with bounded connect/read
+  timeouts and requires a 2xx status. This executes a local
+  filesystem deploy; it still does not build/push images, start
+  processes, or talk to an orchestrator (see README Limits).
+- UTF-8 paths: copy sources/destinations, `workdir`, and
+  `binary_path` may now contain non-ASCII UTF-8 (e.g. `café/app`).
+  Homoglyph/fullwidth/format-character forms are normalized before
+  every denylist check, so a Cyrillic `.env`, `secret`, or `/etc`
+  is still refused; spaces, controls, bidi/format characters, and
+  combining-mark splices are refused.
+- Credential scan strengthened: modern token prefixes (OpenAI/
+  Anthropic-style `sk-`/`sk-ant-`, Google `AIza`, Hugging Face,
+  npm, PyPI, DigitalOcean, xAI, Groq, Resend, SendGrid, Shopify,
+  Docker Hub, Stripe webhook, Vault, age, Telegram bot, Slack/
+  Discord webhooks), generic three-part JWTs, XML element
+  assignments, leetspeak sensitive keys, combining-mark splicing,
+  `\u{...}` escapes, and high-entropy mixed-class token runs.
+  Still a heuristic, not a proof of absence (README Limits).
+
+Tested with Blood toolchain 0.0.29.
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.1.1] - 2027-01-01
 
 ### Added
@@ -12,7 +54,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
 
 Tested with Blood toolchain 0.0.28.
-
 
 ## [0.1.0] - 2026-12-31
 

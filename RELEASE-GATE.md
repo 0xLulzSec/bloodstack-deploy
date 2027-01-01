@@ -13,14 +13,14 @@ Publish path (after the owner's single final approval):
 
 ```bash
 scripts/release-gate.sh              # verify tag/checksum/library gate
-scripts/release-gate.sh v0.1.1 --with-tests
+scripts/release-gate.sh v0.2.0 --with-tests
 scripts/release-gate.sh --write-checksums   # regenerate SHA256SUMS locally
 ```
 
 The gate fails closed on: root package gaining an `entry` or losing
 `caps: []`; tag != `package.blood` version; examples version drift;
 a non-empty Unreleased changelog section; top changelog release
-heading != manifest version; toolchain 0.0.28 pin missing from
+heading != manifest version; toolchain 0.0.29 pin missing from
 `workspace.blood`, CI, README, or CHANGELOG; README install pin
 != `@v<version>`; `SHA256SUMS` missing, incomplete (file-list
 comparison, not just content), stale, or failing `sha256sum -c`.
@@ -75,6 +75,12 @@ run by the local gate work:
   does not execute them, and config/secret/DB-migration rollback is
   out of scope for the plan. `rollback_plan` keeps the caller's
   current-context namespace; `rollback_plan_in_namespace` pins one.
+- The local executor (`deploy_local`/`deploy_local_checked`/
+  `rollback_local`) executes a local filesystem deploy only:
+  staged immutable releases, atomic `CURRENT` switch, optional
+  real loopback HTTP health gate. It does not build/push images,
+  start processes, or talk to an orchestrator/registry; see the
+  README Limits section for the full boundary list.
 - Preview name disambiguation uses FNV-1a over the original
   app/branch/pr identity: collision-resistant for naming, not a
   security digest.

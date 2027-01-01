@@ -934,7 +934,7 @@ test "negative: copy source and path homoglyphs refused" {
     let zw = r2_utf8([226, 128, 139])
     let bom = r2_utf8([239, 187, 191])
     for src in [".${cyr_e}nv", "s${cyr_e}cret.txt", "id_rs${cyr_a}",
-        "cert.p${cyr_e}m", "assets/caf${cyr_e}.txt", ".env${zw}",
+        "cert.p${cyr_e}m", ".env${zw}",
         "${bom}app", "credentials${zw}.json"] {
         let m = sample()
         m.binary_source = src.clone()
@@ -948,19 +948,31 @@ test "negative: copy source and path homoglyphs refused" {
     dest.extra_copies.push("assets:/${cyr_e}tc/passwd")
     assert dockerfile(dest) is .Err(_)
     assert codes(validate_manifest(dest, true)).contains("extra_copies.entry")
+    // UTF-8 paths are allowed on their merits: a Cyrillic app
+    // directory is not /app and not a system path, and café is a
+    // plain filename. Only forms that normalize to a refused
+    // name (above: .env, secret, id_rsa, .pem, /etc) refuse.
     let work = sample()
     work.workdir = "/${cyr_a}pp"
-    assert dockerfile(work) is .Err(_)
-    assert oci_config_json(work) is .Err(_)
+    assert dockerfile(work) is .Ok(_)
+    assert oci_config_json(work) is .Ok(_)
     let bin = sample()
     bin.binary_path = "/usr/local/bin/${cyr_a}pp"
-    assert dockerfile(bin) is .Err(_)
-    assert codes(validate_manifest(bin, true)).contains("binary.path")
-    // Plain ASCII paths keep working.
+    assert dockerfile(bin) is .Ok(_)
+    let cafe = r2_utf8([99, 97, 102, 195, 169])
     let ok = sample()
-    ok.extra_copies.push("assets/cafe.txt:/app/cafe.txt")
+    ok.binary_source = "assets/${cafe}.txt"
+    ok.extra_copies.push("assets/cafe.txt:/app/${cafe}.txt")
+    ok.workdir = "/srv/${cafe}"
     assert dockerfile(ok) is .Ok(_)
     assert validate_manifest(ok, true).is_empty()
+    // Invisible splicing and private-use code points still refuse.
+    let spliced = sample()
+    spliced.binary_source = "assets/ca${zw}fe.txt"
+    assert dockerfile(spliced) is .Err(_)
+    let pua = sample()
+    pua.binary_source = "assets/${r2_utf8([238, 128, 128])}.txt"
+    assert dockerfile(pua) is .Err(_)
 }
 
 test "negative: credential encodings refused in env labels and source" {
@@ -1423,4 +1435,222 @@ test "audit11: oci labels and manifest json do not leak secrets" {
     secret_arg.entrypoint.push("--token=hunter2secret")
     assert manifest_to_json(secret_arg) is .Err(_)
     assert manifest_to_json(sample()) is .Ok(_)
+}
+
+
+// ---------- local executor + strengthened scan (0.2.0) ----------
+
+fn local_ok(move r: Result<LocalDeploy, str>) -> LocalDeploy {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert e == "unreachable"
+            LocalDeploy {
+                app: "".clone(), release_id: "".clone(),
+                release_dir: "".clone(), current_file: "".clone(),
+                previous_release: "".clone(), health_status: 0,
+                files: Vec.new<str>(),
+            }
+        },
+    }
+}
+
+test "executor: local deploy switches current and rolls back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("deploy-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        std.sys.Fs.create_dir(root)?
+        let first = local_ok(deploy_local(sample(), root, true))
+        assert first.release_id.len() == 64
+        assert first.previous_release == ""
+        assert first.files.len() == 6
+        let cur = match current_release(root, "shop-api") {
+            .Ok(v) => v, .Err(_) => "ERR",
+        }
+        assert cur == first.release_id
+        // Artifacts are really on disk, byte-identical to renders.
+        let df = std.sys.Fs.read_text("${first.release_dir}/Dockerfile")?
+        assert df == ok_text(dockerfile(sample()))
+        // Idempotent redeploy: same id, no previous recorded.
+        let again = local_ok(deploy_local(sample(), root, true))
+        assert again.release_id == first.release_id
+        assert again.previous_release == first.release_id
+        // A changed manifest is a new release; PREVIOUS records old.
+        let changed = sample()
+        changed.version = "1.4.3"
+        let second = local_ok(deploy_local(changed, root, true))
+        assert second.release_id != first.release_id
+        assert second.previous_release == first.release_id
+        // Rollback switches back, and is itself reversible.
+        let back = local_ok(rollback_local(root, "shop-api"))
+        assert back.release_id == first.release_id
+        assert back.previous_release == second.release_id
+        let fwd = local_ok(rollback_local(root, "shop-api"))
+        assert fwd.release_id == second.release_id
+    }
+}
+
+test "executor: invalid manifest and bad roots write nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("deploy-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        std.sys.Fs.create_dir(root)?
+        let bad = sample()
+        bad.env.insert("DATABASE_PASSWORD", "hunter2secret")
+        assert deploy_local(bad, root, true) is .Err(_)
+        let entries = std.sys.Fs.list(root)?
+        assert entries.is_empty()
+        // Missing root and system root refuse; never auto-created.
+        assert deploy_local(sample(), tmp.join("nope")?, true) is .Err(_)
+        assert deploy_local(sample(), "/etc", true) is .Err(_)
+        assert deploy_local(sample(), "relative/root", true) is .Err(_)
+        // Symlinked root and symlinked app dir refuse.
+        let link = tmp.join("link")?
+        std.sys.Fs.symlink(root, link)?
+        assert deploy_local(sample(), link, true) is .Err(_)
+        let outside = tmp.join("outside")?
+        std.sys.Fs.create_dir(outside)?
+        std.sys.Fs.symlink(outside, "${root}/shop-api")?
+        assert deploy_local(sample(), root, true) is .Err(_)
+        assert current_release(root, "shop-api") is .Err(_)
+        assert rollback_local(root, "shop-api") is .Err(_)
+    }
+}
+
+test "executor: tampered release and corrupt pointer refuse" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("deploy-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        std.sys.Fs.create_dir(root)?
+        let first = local_ok(deploy_local(sample(), root, true))
+        // Tamper with the published release: redeploy of the same
+        // manifest must refuse instead of overwriting or switching.
+        std.sys.Fs.write("${first.release_dir}/Dockerfile",
+            std.bytes.of_str("FROM evil\n"))?
+        assert deploy_local(sample(), root, true) is .Err(_)
+        let cur = match current_release(root, "shop-api") {
+            .Ok(v) => v, .Err(_) => "ERR",
+        }
+        assert cur == first.release_id
+        // Corrupt CURRENT refuses rather than guessing.
+        std.sys.Fs.write(first.current_file, std.bytes.of_str("junk\n"))?
+        assert current_release(root, "shop-api") is .Err(_)
+        assert deploy_local(sample(), root, true) is .Err(_)
+    }
+}
+
+fn mock_health_once(listener: std.os.Fd, status: u64) -> str
+    needs { std.sys.Net }
+{
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept",
+    }
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let _ = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
+    let resp = "HTTP/1.1 ${status} Mock\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    let sent: bool = try {
+        std.sys.Net.send(conn, std.bytes.of_str(resp))?; true
+    } catch { _ => false }
+    std.sys.Net.close_quiet(move conn)
+    if sent { "ok" } else { "FAIL:send" }
+}
+
+fn run_checked_deploy(root: str, status: u64) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:port",
+    }
+    let m = sample()
+    m.port = port
+    m.health = Healthcheck.http("/healthz", 0)
+    let summary = ""
+    scope {
+        let mock = fork { mock_health_once(listener, status) }
+        let deployed = deploy_local_checked(m, root, true, 5000)
+        let mock_result = std.tasks.Task.join_ok(move mock)
+        summary = match deployed {
+            .Ok(d) => "ok:${d.health_status}:${mock_result}",
+            .Err(e) => "err:${mock_result}:${e}",
+        }
+    }
+    summary
+}
+
+test "executor: checked deploy gates on real loopback health" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("deploy-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("root")?
+        std.sys.Fs.create_dir(root)?
+        // Healthy loopback service: deploy switches, status recorded.
+        let ok = run_checked_deploy(root, 200)
+        assert ok.starts_with("ok:200:")
+        let cur = match current_release(root, "shop-api") {
+            .Ok(v) => v, .Err(_) => "ERR",
+        }
+        assert cur.len() == 64
+        // Unhealthy service: gate fails, CURRENT untouched. (Same
+        // manifest shape, new version so the release differs.)
+        let root2 = tmp.join("root2")?
+        std.sys.Fs.create_dir(root2)?
+        let bad = run_checked_deploy(root2, 503)
+        assert bad.starts_with("err:")
+        let cur2 = match current_release(root2, "shop-api") {
+            .Ok(v) => v, .Err(_) => "ERR",
+        }
+        assert cur2 == ""
+        // Nothing listening: probe itself fails closed.
+        let m = sample()
+        m.port = 1
+        assert probe_loopback_health(m, 500) is .Err(_)
+        // Exec healthchecks cannot be loopback-probed.
+        let exec_m = sample()
+        exec_m.health = Healthcheck.exec(["/bin/true"])
+        assert probe_loopback_health(exec_m, 500) is .Err(_)
+    }
+}
+
+test "scan: modern token shapes xml leet and entropy refused" {
+    let forms = [
+        "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "sk-1234567890abcdefghij1234567890",
+        "AIzaSyA1234567890abcdefghijklmnopqrstu",
+        "hf_1234567890abcdefghij1234567890abcd",
+        "npm_1234567890abcdefghij1234567890abcd",
+        "hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXXXXXXXXXX",
+        "123456789:AAE1234567890abcdefghijklmnopqrstuvw",
+        "<password>hunter2secret</password>",
+        "<api-key>hunter2secret</api-key>",
+        "p@ssw0rd=hunter2secret",
+        "t0ken: hunter2secret",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
+        "aB3dF6hJ9kL2mN5pQ8rS1tV4wX7yZ0aC3eG6jK9m",
+        "gh\u{301}p_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "\\u{70}assword=hunter2secret",
+    ]
+    for v in forms {
+        let m = sample()
+        m.env.insert("HINT", v.clone())
+        assert dockerfile(m) is .Err(_)
+    }
+    // Innocent lookalikes stay innocent.
+    let ok = sample()
+    ok.env.insert("ML", "sk-learn-model-training-pipeline")
+    ok.env.insert("NOTE", "re_entry_point_for_the_app")
+    ok.env.insert("CHECKSUM", sha256_hex_for_test())
+    ok.env.insert("SLUG", "a-very-long-lowercase-slug-name-for-the-service")
+    assert dockerfile(ok) is .Ok(_)
+    assert validate_manifest(ok, true).is_empty()
 }

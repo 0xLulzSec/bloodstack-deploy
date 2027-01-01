@@ -69,14 +69,19 @@ Targets for an independently maintained project, not an SLA:
 
 ## Declared surface
 
-- Capabilities (`caps`): none (`caps: []`; `test_caps: [.Fs]` for its own tests only)
+- Capabilities (`caps`): none declared (`caps: []`); the pure renderers need none, and the local executor runs only with caller-granted `[.Fs, .Net, .Clock]` (Net is used solely for the 127.0.0.1 health probe). `test_caps` additionally covers its own tests
 - FFI / native bridges: none
 - Dependencies: none (`deps: []`)
-- External services / data leaving the machine: none — it does not build images, push to a registry, or talk to
-  an orchestrator; the caller owns those steps
+- External services / data leaving the machine: none. The local
+  executor writes only under a caller-chosen local root and its
+  health probe dials 127.0.0.1 only; it does not build images,
+  push to a registry, or talk to an orchestrator — the caller
+  owns those steps
 
 Generated Dockerfiles, OCI configs, names, and rollback plans are
-text for the caller to review and execute elsewhere. A manifest this
+text for the caller to review and execute elsewhere; the local
+executor deploys those artifacts to a local root as documented
+in the README (including its Limits section). A manifest this
 package validates is only as trustworthy as the facts the caller fed
 it (image references, layer digests, domains); validation here is not
 proof an image is safe to deploy, and secrets must never be baked

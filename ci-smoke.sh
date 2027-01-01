@@ -137,7 +137,7 @@ cp -r "$PWD" "$TMP/ws/bloodstack-deploy"
 cat > "$TMP/ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["consumer", "bloodstack-deploy"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
 cat > "$TMP/ws/consumer/package.blood" <<'EOF'
@@ -205,6 +205,64 @@ ENTRYPOINT ["/usr/local/bin/app"]
 EOF
 diff -u "$TMP/expected-consumer.txt" "$TMP/out.txt" \
   || { echo "SMOKE FAIL: consumer quick-start output drifted from README"; fails=$((fails+1)); }
+
+# Executor consumer: a second clean consumer granting the executor
+# capabilities actually deploys to a local root and reads CURRENT
+# back. The root path is injected by this script (mktemp dir).
+mkdir -p "$TMP/ws/executor" "$TMP/deploy-root"
+cat > "$TMP/ws/executor/package.blood" <<'EOF'
+Package {
+    name: "deploy_executor_consumer"
+    version: "0.1.0"
+    entry: "app_executor.main"
+    caps: [.Stdio, .Fs, .Net, .Clock, .Env]
+    deps: [
+        Dep { name: "bloodstack_deploy", source: .Path { path: "../bloodstack-deploy" }, caps: [.Fs, .Net, .Clock] }
+    ]
+}
+EOF
+cat > "$TMP/ws/executor/main.blood" <<'EOF'
+namespace app_executor
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    provide { std.sys.Host } {
+        let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let m = bloodstack_deploy.Manifest.new(
+            "shop-api", "registry.example.com/shop-api@${digest}")
+        m.replicas = 2
+        let root = "__DEPLOY_ROOT__"
+        let deployed = bloodstack_deploy.deploy_local(m, root, true)
+        match deployed {
+            .Ok(d) => {
+                let cur = bloodstack_deploy.current_release(root, "shop-api")
+                let cur_id = match cur { .Ok(v) => v.clone(), .Err(_) => "ERR" }
+                if cur_id == d.release_id && d.release_id.len() == 64 {
+                    std.sys.Stdio.write_out("executor deploy ok\n")?
+                } else {
+                    std.sys.Stdio.write_out("executor deploy MISMATCH\n")?
+                }
+            },
+            .Err(msg) => std.sys.Stdio.write_out("executor deploy error: ${msg}\n")?,
+        }
+    }
+}
+EOF
+sed -i "s|__DEPLOY_ROOT__|$TMP/deploy-root|" "$TMP/ws/executor/main.blood"
+# The executor consumer is a second workspace member.
+cat > "$TMP/ws/workspace.blood" <<'EOF'
+Workspace {
+    members: ["consumer", "executor", "bloodstack-deploy"]
+    toolchain: "0.0.29"
+}
+EOF
+run_executor() { (cd "$TMP/ws/executor" && timeout 300 "$BLOOD_BIN" run); }
+expect_rc 0 "executor consumer blood run" run_executor
+grep -qx 'executor deploy ok' "$TMP/out.txt" \
+  || { echo "SMOKE FAIL: executor consumer did not deploy"; cat "$TMP/out.txt" "$TMP/err.txt"; fails=$((fails+1)); }
+test -f "$TMP/deploy-root/shop-api/CURRENT" \
+  || { echo "SMOKE FAIL: executor CURRENT pointer missing"; fails=$((fails+1)); }
 
 # CLI exit codes: release-gate refuses unknown arguments with 2.
 run_gate_bogus() { bash scripts/release-gate.sh --bogus; }
