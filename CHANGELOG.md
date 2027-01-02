@@ -39,6 +39,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   `\u{...}` escapes, and high-entropy mixed-class token runs.
   Still a heuristic, not a proof of absence (README Limits).
 
+- Governance: `.github/CODEOWNERS` (`* @0xLulzSec`) and the
+  private security contact in `SECURITY.md`; the release gate
+  now requires both and `SHA256SUMS` covers every package
+  file except itself, explicitly including
+  `.github/workflows/ci.yml` and `.github/CODEOWNERS`
+  (previously `ci.yml` was excluded from the sums).
+
 Tested with Blood toolchain 0.0.29.
 
 ## [0.1.2] - 2027-01-01

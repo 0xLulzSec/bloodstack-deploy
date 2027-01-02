@@ -128,20 +128,26 @@ if ! grep -Fq "@v$version" README.md; then
         || fail "README.md has no @v$version install pin and no honest not-tagged statement"
 fi
 
+# --- governance: CODEOWNERS and SECURITY contact, fail closed
+[ -f .github/CODEOWNERS ] || fail ".github/CODEOWNERS missing"
+[ "$(cat .github/CODEOWNERS)" = '* @0xLulzSec' ] \
+    || fail ".github/CODEOWNERS is not exactly '* @0xLulzSec'"
+grep -Fq 'anonymous@rebirth666.com' SECURITY.md \
+    || fail "SECURITY.md has no private security contact"
+if grep -q 'TODO' SECURITY.md; then
+    fail "SECURITY.md still contains TODO"
+fi
+
 # --- SHA256SUMS: completeness first, then content
 list_files() {
-    # .github/workflows/ci.yml is deliberately not covered:
-    # workflow files cannot be updated by the snapshot push
-    # path used for this repo, so a sums entry for the local
-    # ci.yml could never verify against the pushed tree (and
-    # an entry for the pushed ci.yml could never verify
-    # locally). The gate still pin-checks ci.yml directly
-    # above; SHA256SUMS covers every other package file, so
-    # it verifies identically locally and on the pushed tree.
+    # SHA256SUMS covers every package file except itself and
+    # VCS/toolchain caches -- explicitly including
+    # .github/workflows/ci.yml and .github/CODEOWNERS, so a
+    # workflow or ownership change cannot slip past the sums
+    # (the gate also pin-checks ci.yml directly above).
     find . -type f \
         -not -path './.git/*' -not -path './.blood/*' \
         -not -path './examples/.blood/*' \
-        -not -path './.github/workflows/ci.yml' \
         -not -name 'SHA256SUMS' -not -name 'SHA256SUMS.tmp' -not -name 'SHA256SUMS.tmp.*' \
         | sed 's|^\./||' | LC_ALL=C sort
 }
@@ -174,6 +180,10 @@ if [ "$listed" != "$actual" ]; then
     diff <(printf '%s\n' "$listed") <(printf '%s\n' "$actual") >&2 || true
     fail "SHA256SUMS is incomplete or stale (regenerate with --write-checksums)"
 fi
+for required in .github/workflows/ci.yml .github/CODEOWNERS; do
+    printf '%s\n' "$listed" | grep -qx "$required" \
+        || fail "SHA256SUMS does not list $required"
+done
 sha256sum -c SHA256SUMS >/dev/null || fail "sha256sum -c SHA256SUMS failed"
 
 # --- optional: tests, example, clean consumer (vendored library)

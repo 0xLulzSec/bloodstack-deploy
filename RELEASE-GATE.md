@@ -32,16 +32,15 @@ toolchain, so the true consumer install proof is the tagged
 `blood pkg add` below — that is a final-gate item, not claimed here.
 
 `SHA256SUMS` covers every file in the package except itself,
-`.git/`, `.blood/` caches, and `.github/workflows/ci.yml`.
-The workflow is excluded because workflow files cannot be
-updated by the snapshot push path used for this repo: a sums
-entry for the local (pinned) `ci.yml` could never verify
-against the pushed tree, whose `ci.yml` predates the pinning.
-The gate pin-checks `ci.yml` directly instead, and will fail
-on the pushed tree until the pinned workflow is applied by a
-push with workflow scope — that failure is honest, not waived.
-Any other file change after generation must regenerate
-`SHA256SUMS` or the gate (and tag CI) goes red.
+`.git/`, and `.blood/` caches — explicitly including
+`.github/workflows/ci.yml` and `.github/CODEOWNERS`, so a
+workflow or ownership change cannot slip past the sums. The
+gate additionally pin-checks `ci.yml` directly, requires
+`CODEOWNERS` to be exactly `* @0xLulzSec`, and requires the
+private security contact in `SECURITY.md` with no `TODO`
+left. Any file change after generation must regenerate
+`SHA256SUMS` (as the final step) or the gate (and tag CI)
+goes red.
 
 ## Final gate — Luna closing criteria (recorded, NOT executed here)
 
