@@ -15,6 +15,8 @@ security audit of your own code.
 
 ## Reporting a vulnerability
 
+> Private security contact: anonymous@rebirth666.com
+
 **Do not open a public issue for a security vulnerability.**
 
 Report it privately through GitHub private vulnerability reporting
